@@ -1,0 +1,104 @@
+<script>
+/* Components.html — UI primitives (escaping, icons, badges, modals, toasts, formatting). */
+var UI = (function () {
+  var TZ = 'America/New_York';
+  function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+  function icon(name, cls) { return '<i data-lucide="' + name + '" class="icon ' + (cls || '') + '"></i>'; }
+  function refreshIcons() { try { if (window.lucide) lucide.createIcons(); } catch (e) {} }
+  function badge(text, tone, ic, tip) { return '<span class="badge b-' + (tone || 'gray') + '"' + (tip ? ' data-tip="' + esc(tip) + '"' : '') + '>' + (ic ? icon(ic, 'icon-sm') : '') + esc(text) + '</span>'; }
+
+  var STATUS_TONE = {
+    'New': 'gray', 'Processing': 'blue', 'Identity Verification Required': 'err', 'Data Validation Required': 'warn', 'Processing Failed': 'err',
+    'Pending Action Approval': 'ok', 'Policy Exception Required': 'warn', 'Action Approved': 'ok', 'Action Rejected': 'gray',
+    'Pending Manual Execution': 'blue', 'Manual Execution Failed': 'err', 'Pending Final Reply': 'ok', 'Pending Reply Approval': 'ok',
+    'Reply Approved': 'ok', 'Pending Manual Sending': 'blue', 'Awaiting Student Clarification': 'gray', 'Escalated': 'err', 'No Action Required': 'gray', 'Completed': 'ok'
+  };
+  function statusBadge(s) { return badge(s || 'Unprocessed', s ? STATUS_TONE[s] || 'gray' : 'gray'); }
+
+  function parts(iso) {
+    var f = new Intl.DateTimeFormat('en-US', { timeZone: TZ, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return f.format(new Date(iso));
+  }
+  function dt(iso) { if (!iso) return '—'; try { return parts(iso); } catch (e) { return iso; } }
+  function dtz(iso) { return iso ? dt(iso) + ' ET' : '—'; }
+  function day(iso) { return new Intl.DateTimeFormat('en-US', { timeZone: TZ, month: 'short', day: 'numeric' }).format(new Date(iso)); }
+  function time(iso) { return new Intl.DateTimeFormat('en-US', { timeZone: TZ, hour: 'numeric', minute: '2-digit' }).format(new Date(iso)); }
+  function etKey(iso) {
+    var p = {}; new Intl.DateTimeFormat('en-US', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(iso)).forEach(function (x) { p[x.type] = x.value; });
+    return { key: p.year + '-' + p.month + '-' + p.day, h: +p.hour % 24 };
+  }
+  function ago(iso) {
+    if (!iso) return '';
+    var s = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (s < 60) return 'just now'; if (s < 3600) return Math.floor(s / 60) + 'm ago'; if (s < 86400) return Math.floor(s / 3600) + 'h ago'; return Math.floor(s / 86400) + 'd ago';
+  }
+
+  function toast(msg, kind) {
+    var el = document.createElement('div');
+    el.className = 'toast ' + (kind || '');
+    el.innerHTML = icon(kind === 'err' ? 'alert-circle' : kind === 'ok' ? 'check-circle-2' : 'info') + '<div>' + esc(msg) + '</div>';
+    document.getElementById('toasts').appendChild(el);
+    refreshIcons();
+    setTimeout(function () { el.remove(); }, kind === 'err' ? 7000 : 3500);
+  }
+
+  /** modal({title, body(html), wide, actions:[{label, cls, onClick(close, root) -> false keeps open}]}) */
+  function modal(opts) {
+    var root = document.getElementById('modal-root');
+    var wrap = document.createElement('div');
+    wrap.className = 'overlay';
+    wrap.innerHTML = '<div class="modal ' + (opts.wide ? 'wide' : '') + '" role="dialog" aria-modal="true"><div class="modal-h">' + (opts.icon ? icon(opts.icon) : '') + esc(opts.title) +
+      '<button class="btn ghost icon-only right" data-x aria-label="Close">' + icon('x') + '</button></div><div class="modal-b">' + opts.body + '</div><div class="modal-f"></div></div>';
+    var foot = wrap.querySelector('.modal-f');
+    function close() { wrap.remove(); }
+    (opts.actions || [{ label: 'Close' }]).forEach(function (a) {
+      var b = document.createElement('button');
+      b.className = 'btn ' + (a.cls || '');
+      b.textContent = a.label;
+      b.onclick = function () {
+        if (!a.onClick) return close();
+        var r = a.onClick(close, wrap);
+        if (r && r.then) { b.disabled = true; r.then(function (keep) { b.disabled = false; if (keep !== false) close(); }, function () { b.disabled = false; }); }
+        else if (r !== false) close();
+      };
+      foot.appendChild(b);
+    });
+    wrap.querySelector('[data-x]').onclick = close;
+    wrap.addEventListener('mousedown', function (e) { if (e.target === wrap) close(); });
+    root.appendChild(wrap);
+    refreshIcons();
+    var first = wrap.querySelector('input,select,textarea');
+    if (first) first.focus();
+    return { close: close, el: wrap };
+  }
+
+  function confirmModal(title, html, label, cls) {
+    return new Promise(function (resolve) {
+      modal({ title: title, icon: 'alert-triangle', body: html, actions: [{ label: 'Cancel', onClick: function () { resolve(false); } }, { label: label || 'Confirm', cls: cls || 'primary', onClick: function () { resolve(true); } }] });
+    });
+  }
+
+  function empty(ic, title, sub) { return '<div class="empty">' + icon(ic) + '<div style="font-weight:600;color:var(--slate)">' + esc(title) + '</div><div class="small">' + esc(sub || '') + '</div></div>'; }
+
+  function download(name, text) {
+    var blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  }
+
+  function copy(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text);
+    var ta = document.createElement('textarea'); ta.value = text; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } finally { ta.remove(); }
+    return Promise.resolve();
+  }
+
+  function formVals(root) {
+    var o = {};
+    root.querySelectorAll('[name]').forEach(function (el) { o[el.name] = el.type === 'checkbox' ? el.checked : el.value; });
+    return o;
+  }
+
+  return { esc: esc, icon: icon, refreshIcons: refreshIcons, badge: badge, statusBadge: statusBadge, STATUS_TONE: STATUS_TONE, dt: dt, dtz: dtz, day: day, time: time, etKey: etKey, ago: ago, toast: toast, modal: modal, confirmModal: confirmModal, empty: empty, download: download, copy: copy, formVals: formVals };
+})();
+</script>

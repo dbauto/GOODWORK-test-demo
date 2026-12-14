@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sol y Lengua — Scheduling Inbox Assistant</title>
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <div id="app">
+    <aside class="sidebar" id="sidebar"></aside>
+    <div class="main">
+      <header class="header" id="header"></header>
+      <main class="content" id="content">
+        <div class="skel" style="width:40%"></div><div class="skel" style="width:70%"></div><div class="skel" style="width:55%"></div>
+      </main>
+    </div>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toasts"></div>
+  <script src="https://cdn.jsdelivr.net/npm/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+  <?!= include('Components'); ?>
+  <?!= include('Scripts'); ?>
+</body>
+</html>

@@ -1,0 +1,78 @@
+runId,runLabel,runAt,emailNo,expectedIntent,actualIntent,expectedStudent,actualStudent,expectedSession,actualSession,expectedNoticeMin,actualNoticeMin,actualNotice,applicablePolicy,expectedAction,actualAction,humanDecision,suggestedReply,verdict,fieldResults,observedIssue,correctiveAction,extractor
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,1,rescheduling,rescheduling,STU-001,STU-001,2026-12-10 10:00,2026-12-10 10:00,140,140,2h 20m,Rescheduling notice ≥ 24h [Failed] | Max 2 reschedules per package [Passed] | Duplicate bookings are flagged and blocked [Failed] | Emergency exceptions require Paula [Warning],RETAIN_BOOKING,RETAIN_BOOKING,Yes,"Hi Linda,
+
+No problem at all — thanks for letting me know! Your class on Thursday, December 10 at 10:00 AM with Andrés stays as scheduled.
+See you in class!
+
+Best,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""pass"",""notice"":""pass""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,2,rescheduling,rescheduling,STU-002,STU-002,2026-12-14 14:00,2026-12-14 14:00,7065,7065,117h 45m (4d 21h 45m),Rescheduling notice ≥ 24h [Passed] | Max 2 reschedules per package [Failed],REVIEW_POLICY_EXCEPTION,REVIEW_POLICY_EXCEPTION,Yes,"Hi Gary,
+
+Thanks for your message. You've already used the 2 reschedules included in your package, so I need to review this request. I'll get back to you shortly with what we can do.
+
+Best,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""pass"",""notice"":""pass""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,3,immersion_inquiry,immersion_inquiry,STU-003,STU-003,2026-12-11 09:00,2026-12-11 09:00,,2338,38h 58m (1d 14h 58m),,ROUTE_PACKAGE_INQUIRY,ROUTE_PACKAGE_INQUIRY,Yes,"Hi Susan,
+
+It's so lovely to hear you've enjoyed your classes with Andrés!
+I'll put together information about an immersion in Oaxaca in March — what it involves and the pricing — and send it over shortly.
+
+Best,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""pass"",""notice"":""n/a""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,4,cancellation,cancellation,STU-004,STU-004,2026-12-16 11:00; 2026-12-23 11:00,2026-12-16 11:00; 2026-12-23 11:00,9510; 19590,9510; 19590,158h 30m (6d 14h 30m); 326h 30m (13d 14h 30m),Cancellation notice ≥ 24h [Passed],CANCEL_SESSIONS,CANCEL_SESSIONS,Yes,"Hi Robert,
+
+Thanks for letting me know in advance. I've received your request to cancel these classes:
+• Wednesday, December 16 at 11:00 AM
+• Wednesday, December 23 at 11:00 AM
+Since you gave more than 24 hours' notice, the credit for each class is eligible to be returned. I'll confirm once they're processed.
+About your remaining classes: I'll confirm your up-to-date balance together with the changes.
+
+Best,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""pass"",""notice"":""pass""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,5,rescheduling,rescheduling,STU-005,STU-005,2026-12-15 16:00,2026-12-15 16:00,7790,7790,129h 50m (5d 9h 50m),Rescheduling notice ≥ 24h [Passed] | Max 2 reschedules per package [Passed],OFFER_ALTERNATIVE,OFFER_ALTERNATIVE,Yes,"Hola Margaret,
+
+Claro, podemos buscar otro día para tu clase del martes 15 de diciembre a las 16:00.
+Estos son los horarios disponibles de Camila:
+• lunes 14 de diciembre a las 16:00
+• jueves 17 de diciembre a las 10:00
+¿Cuál te viene mejor? En cuanto me digas, lo confirmo y te aviso.
+
+Un saludo,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""pass"",""notice"":""pass""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,6,couple_session_inquiry,couple_session_inquiry,STU-006,STU-006,2026-12-17 13:00,2026-12-17 13:00,10455,10455,174h 15m (7d 6h 15m),Cancellation notice ≥ 24h [Passed] | Unconfirmed couple-session policies require Paula [Warning],REVIEW_POLICY_EXCEPTION,REVIEW_POLICY_EXCEPTION,Yes,"Hi Helen,
+
+Thanks for checking. I'm confirming how solo attendance works for couple classes and whether it uses a credit, and I'll get back to you before your class on Thursday, December 17 at 1:00 PM.
+About your remaining classes: I'll confirm your up-to-date balance together with the changes.
+
+Best,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""pass"",""notice"":""pass""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,7,rescheduling,rescheduling,UNKNOWN,UNKNOWN,,,,,,,REQUEST_CLARIFICATION,REQUEST_CLARIFICATION,Yes,"Hi,
+
+Thanks for your message. I couldn't find a student account linked to this email address.
+Could you reply with the email address you registered with (or your full name and your coach's name), plus the date and time of the class you mean? As soon as I've confirmed your details, I'll get back to you with options.
+
+Best,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""n/a"",""notice"":""n/a""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,8,withdrawn_request,withdrawn_request,STU-001,STU-001,2026-12-10 10:00,2026-12-10 10:00,,119,1h 59m,,RETAIN_BOOKING,RETAIN_BOOKING,Yes,"Hi Linda,
+
+No problem at all — thanks for letting me know! Your class on Thursday, December 10 at 10:00 AM with Andrés stays as scheduled.
+See you in class!
+
+Best,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""pass"",""notice"":""n/a""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,9,credit_dispute,credit_dispute,STU-002,STU-002,2026-12-09 (historical),2026-12-09 (historical),,,,Credit disputes require manual investigation [Warning],INVESTIGATE_CREDIT_DISPUTE,INVESTIGATE_CREDIT_DISPUTE,Yes,"Hi Gary,
+
+I'm really sorry about the trouble with the Zoom link — I know how frustrating that is. I'm looking into what happened with that class and will follow up about the credit once I've checked.
+
+Best,
+Paula
+Sol y Lengua",Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""pass"",""notice"":""n/a""}",,,Deterministic demo extractor (rules — not AI)
+RUN-D464FE5CCE,All ten emails — deterministic demo extractor,2026-12-14T12:50:46.366Z,10,automatic_reply,automatic_reply,STU-006,STU-006,,,,,,,NO_ACTION,NO_ACTION,No,,Pass,"{""intent"":""pass"",""student"":""pass"",""action"":""pass"",""humanDecision"":""pass"",""sessions"":""n/a"",""notice"":""n/a""}",,,Deterministic demo extractor (rules — not AI)

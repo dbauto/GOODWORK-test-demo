@@ -1,0 +1,906 @@
+<script>
+/* Scripts.html — application state, routing and views. */
+(function () {
+  var esc = UI.esc, icon = UI.icon, badge = UI.badge;
+
+  var S = {
+    state: null, route: 'overview', sel: null, tab: 'summary', inboxFilter: 'all', search: '', sort: 'desc', checked: {},
+    collapsed: false, queueFilter: 'all', queueSearch: '', logsTab: 'activity', logSearch: '', logSeverity: '', procSearch: '', stuSearch: '',
+    calWeek: '2026-12-14', calStudent: '', calCoach: '', draftEdits: {}, busy: false, notifOpen: false, collapsedSecs: {}, testRunId: '', compareRunId: ''
+  };
+
+  var NAV = [
+    ['WORKSPACE', [['overview', 'Overview', 'layout-dashboard'], ['inbox', 'Scheduling Inbox', 'inbox'], ['queue', 'Review Queue', 'list-checks'], ['processed', 'Processed Requests', 'archive'], ['students', 'Student Directory', 'users'], ['calendar', 'Scheduling Calendar', 'calendar-days']]],
+    ['CONFIGURATION', [['policies', 'Scheduling Policies', 'scale'], ['integrations', 'Integrations', 'plug'], ['ai', 'AI Configuration', 'sparkles']]],
+    ['ADMINISTRATION', [['tests', 'Test Center', 'flask-conical'], ['logs', 'Activity Logs', 'scroll-text'], ['settings', 'Settings', 'settings']]]
+  ];
+  var TITLES = {}; NAV.forEach(function (s) { s[1].forEach(function (n) { TITLES[n[0]] = n[1]; }); });
+
+  var PENDING = ['Identity Verification Required', 'Data Validation Required', 'Pending Action Approval', 'Policy Exception Required', 'Action Rejected', 'Pending Manual Execution', 'Manual Execution Failed', 'Pending Final Reply', 'Pending Reply Approval', 'Reply Approved', 'Pending Manual Sending', 'Escalated'];
+
+  // ------------------------------------------------------------------ server calls
+  function call(method, payload) {
+    return new Promise(function (resolve, reject) {
+      google.script.run
+        .withSuccessHandler(function (s) { var r = JSON.parse(s); if (r.ok) resolve(r.data); else reject(new Error(r.error)); })
+        .withFailureHandler(function (e) { reject(e instanceof Error ? e : new Error(String(e && e.message || e))); })
+        .api(method, JSON.stringify(payload || {}));
+    });
+  }
+  function act(method, payload, okMsg) {
+    S.busy = true; renderHeader();
+    return call(method, payload).then(function (data) {
+      if (okMsg) UI.toast(okMsg, 'ok');
+      return load(true).then(function () { return data; });
+    }).catch(function (e) { UI.toast(e.message, 'err'); throw e; }).finally(function () { S.busy = false; renderHeader(); });
+  }
+  function load(silent) {
+    if (!silent) { S.loading = true; }
+    return call('getState').then(function (st) { S.state = st; S.loading = false; render(); })
+      .catch(function (e) { S.loading = false; document.getElementById('content').innerHTML = '<div class="banner err">' + icon('alert-octagon') + '<div><b>Could not load application data.</b><br>' + esc(e.message) + '</div></div>'; UI.refreshIcons(); });
+  }
+
+  // ------------------------------------------------------------------ helpers
+  function st() { return S.state; }
+  function reqFor(emailId) { return st().requests.filter(function (r) { return r.emailId === emailId; })[0] || null; }
+  function emailFor(req) { return st().inbox.filter(function (e) { return e.emailId === req.emailId; })[0]; }
+  function student(id) { return st().students.filter(function (s) { return s.studentId === id; })[0]; }
+  function isAdmin() { return st().user && st().user.roles.indexOf('Administrator') >= 0; }
+  function canReview() { var r = st().user && st().user.roles; return r && (r.indexOf('Scheduling Lead') >= 0 || r.indexOf('Administrator') >= 0); }
+  function intentLabel(k) { return st().intentLabels[k] || k || '—'; }
+  function actionTitle(k) { return (st().actions[k] || {}).title || k; }
+  function intents(r) { return (r && r.intentsJson) || []; }
+  function verified(r) { return r && r.analysisJson && /Verified exact match|Manually verified/.test(r.identityStatus) && r.studentId; }
+  function idBadge(r) {
+    if (!r) return badge('Identity not checked', 'gray');
+    if (/Verified exact/.test(r.identityStatus)) return badge('Verified', 'ok', 'badge-check');
+    if (/Manually/.test(r.identityStatus)) return badge('Manually verified', 'ok', 'user-check');
+    return badge(r.identityStatus || 'Unknown', 'err', 'user-x');
+  }
+  function urgent(r, e) {
+    if (!r || !r.analysisJson) return false;
+    if (['rescheduling', 'cancellation', 'withdrawn_request', 'couple_session_inquiry'].indexOf(r.primaryIntent) < 0) return false;
+    var n = r.analysisJson.policy.notices || [];
+    return PENDING.indexOf(r.status) >= 0 && n.some(function (x) { return x.minutes >= 0 && x.minutes < 48 * 60; });
+  }
+  function queueCategory(r) {
+    var key = r.analysisJson && r.analysisJson.recommendation && r.analysisJson.recommendation.primaryKey;
+    switch (r.status) {
+      case 'Identity Verification Required': return 'Identity verification';
+      case 'Data Validation Required': return 'Missing information';
+      case 'Policy Exception Required': return 'Policy exception decision';
+      case 'Pending Action Approval': case 'Action Rejected': return key === 'INVESTIGATE_CREDIT_DISPUTE' ? 'Credit investigation' : 'Standard action approval';
+      case 'Pending Manual Execution': case 'Manual Execution Failed': return 'Manual execution confirmation';
+      case 'Pending Final Reply': case 'Pending Reply Approval': case 'Reply Approved': case 'Pending Manual Sending': return 'Final email approval';
+      case 'Escalated': return 'Escalation';
+    }
+    return null;
+  }
+  var FILTERS = [
+    ['all', 'All emails'], ['unprocessed', 'Unprocessed'], ['pending', 'Pending review'], ['rescheduling', 'Rescheduling'], ['cancellation', 'Cancellation'],
+    ['new_booking', 'New booking'], ['credit', 'Credit concerns'], ['package', 'Package inquiries'], ['renewal', 'Renewals'], ['special', 'Special cases'],
+    ['unknown', 'Unknown students'], ['withdrawn', 'Withdrawn requests'], ['autoreply', 'Automatic replies'], ['completed', 'Completed'], ['blocked', 'Blocked'], ['errors', 'Errors']
+  ];
+  function matchFilter(f, e, r) {
+    var it = intents(r);
+    var flags = r && r.analysisJson ? r.analysisJson.policy.flags : {};
+    switch (f) {
+      case 'all': return true;
+      case 'unprocessed': return !r;
+      case 'pending': return r && PENDING.indexOf(r.status) >= 0;
+      case 'rescheduling': return it[0] === 'rescheduling';
+      case 'cancellation': return it[0] === 'cancellation';
+      case 'new_booking': return it[0] === 'new_booking';
+      case 'credit': return it.indexOf('credit_inquiry') >= 0 || it.indexOf('credit_dispute') >= 0;
+      case 'package': return it.some(function (i) { return /package_inquiry|package_completion|immersion/.test(i); });
+      case 'renewal': return it.indexOf('package_renewal') >= 0;
+      case 'special': return !!(r && (r.exception || it.indexOf('couple_session_inquiry') >= 0 || it.indexOf('immersion_inquiry') >= 0));
+      case 'unknown': return !!(r && r.analysisJson && !verified(r));
+      case 'withdrawn': return it[0] === 'withdrawn_request' || !!flags.superseded;
+      case 'autoreply': return it[0] === 'automatic_reply';
+      case 'completed': return r && (r.status === 'Completed' || r.status === 'No Action Required');
+      case 'blocked': return !!(r && (flags.blocked || flags.duplicate || r.status === 'Identity Verification Required'));
+      case 'errors': return r && (r.status === 'Processing Failed' || r.status === 'Manual Execution Failed');
+    }
+    return true;
+  }
+  function textMatch(q, parts) { if (!q) return true; q = q.toLowerCase(); return parts.join(' ').toLowerCase().indexOf(q) >= 0; }
+  function go(route, extra) { S.route = route; Object.assign(S, extra || {}); S.notifOpen = false; render(); document.getElementById('content').scrollTop = 0; }
+  function openRequest(emailId, tab) { go('inbox', { sel: emailId, tab: tab || 'summary', inboxFilter: 'all', search: '' }); }
+
+  // ------------------------------------------------------------------ shell
+  function counts() {
+    var reqs = st().requests;
+    return {
+      unprocessed: st().inbox.filter(function (e) { return !e.requestId; }).length,
+      queue: reqs.filter(function (r) { return queueCategory(r); }).length
+    };
+  }
+  function renderSidebar() {
+    var c = counts();
+    var h = '<div class="brand"><div class="brand-mark">SyL</div><div class="brand-text"><b>Sol y Lengua</b><span>Scheduling Inbox Assistant</span></div></div><nav class="nav">';
+    NAV.forEach(function (sec) {
+      h += '<div class="nav-sec">' + sec[0] + '</div>';
+      sec[1].forEach(function (n) {
+        var cnt = n[0] === 'inbox' ? c.unprocessed : n[0] === 'queue' ? c.queue : 0;
+        h += '<button class="nav-item ' + (S.route === n[0] ? 'active' : '') + '" data-nav="' + n[0] + '" title="' + esc(n[1]) + '">' + icon(n[2]) + '<span class="nav-label">' + esc(n[1]) + '</span>' +
+          (cnt ? '<span class="count ' + (n[0] === 'queue' ? 'warn' : '') + '" data-tip="' + (n[0] === 'inbox' ? 'Unprocessed emails' : 'Requests awaiting review') + '">' + cnt + '</span>' : '') + '</button>';
+      });
+    });
+    h += '</nav><div class="sb-foot"><button class="nav-item" data-collapse title="Collapse sidebar">' + icon(S.collapsed ? 'panel-left-open' : 'panel-left-close') + '<span class="nav-label">Collapse</span></button></div>';
+    document.getElementById('sidebar').innerHTML = h;
+  }
+  function attention() {
+    var out = [];
+    st().requests.forEach(function (r) {
+      var e = emailFor(r);
+      if (r.status === 'Identity Verification Required') out.push([r, 'Identity verification needed']);
+      else if (r.status === 'Policy Exception Required') out.push([r, 'Policy exception decision']);
+      else if (r.status === 'Processing Failed' || r.status === 'Manual Execution Failed') out.push([r, r.status]);
+      else if (r.stale) out.push([r, 'Stale recommendation — re-evaluate']);
+      else if (urgent(r, e)) out.push([r, 'Affected class within 48h']);
+    });
+    return out;
+  }
+  function renderHeader() {
+    if (!st()) return;
+    var u = st().user || { name: '?', roles: [] };
+    var att = attention();
+    var mode = st().mode;
+    var initials = String(u.name || u.email || '?').split(/[\s.@]/).filter(String).slice(0, 2).map(function (x) { return x[0].toUpperCase(); }).join('');
+    var h = '<h1>' + esc(TITLES[S.route] || '') + '</h1>' +
+      '<div class="search">' + icon('search') + '<input id="gsearch" placeholder="Search emails, students, requests…" value="' + esc(S.route === 'inbox' ? S.search : '') + '" aria-label="Global search"></div>' +
+      '<div class="hdr-right">' +
+      (S.busy ? '<span class="small muted row">' + icon('loader-2') + ' Working…</span>' : '') +
+      '<button class="btn icon-only" data-act="refresh" data-tip="Refresh data" aria-label="Refresh">' + icon('refresh-cw') + '</button>' +
+      '<div style="position:relative"><button class="btn icon-only" data-act="notif" aria-label="Notifications">' + icon('bell') + (att.length ? '<span class="badge b-err" style="position:absolute;top:-6px;right:-8px;height:16px;padding:0 4px;font-size:10px">' + att.length + '</span>' : '') + '</button>' +
+      (S.notifOpen ? '<div class="dropdown">' + (att.length ? att.map(function (a) { var e = emailFor(a[0]); return '<div class="dd-item" data-open="' + a[0].emailId + '"><b>' + esc(a[1]) + '</b><div class="small muted">' + esc((e && e.fromName) || '') + ' · ' + esc(a[0].requestId) + '</div></div>'; }).join('') : '<div class="dd-item muted">Nothing needs attention.</div>') + '</div>' : '') + '</div>' +
+      '<span class="mode ' + (mode === 'CONNECTED' ? 'connected' : 'test') + '" data-tip="' + (mode === 'CONNECTED' ? 'Connected Mode: approved read-only sources' : 'Test Mode: synthetic data only. Connected Mode is locked until approved integrations are verified.') + '">' + icon(mode === 'CONNECTED' ? 'link' : 'flask-conical', 'icon-sm') + (mode === 'CONNECTED' ? 'CONNECTED MODE' : 'TEST MODE') + '</span>' +
+      '<div class="user"><div class="avatar">' + esc(initials) + '</div><div><div style="font-weight:600;font-size:12px">' + esc(u.name) + '</div><small>' + esc(u.roles.join(' · ')) + '</small></div></div></div>';
+    document.getElementById('header').innerHTML = h;
+    var gs = document.getElementById('gsearch');
+    gs.addEventListener('keydown', function (e) { if (e.key === 'Enter') { go('inbox', { search: gs.value, inboxFilter: 'all' }); } });
+    UI.refreshIcons();
+  }
+  function render() {
+    if (!st()) return;
+    document.getElementById('app').classList.toggle('collapsed', S.collapsed);
+    renderSidebar(); renderHeader();
+    var c = document.getElementById('content');
+    c.className = 'content' + (S.route === 'inbox' ? ' flush' : '');
+    var keepScroll = {};
+    document.querySelectorAll('[data-keep-scroll]').forEach(function (el) { keepScroll[el.getAttribute('data-keep-scroll')] = el.scrollTop; });
+    var view = VIEWS[S.route] || VIEWS.overview;
+    c.innerHTML = view();
+    document.querySelectorAll('[data-keep-scroll]').forEach(function (el) { var k = el.getAttribute('data-keep-scroll'); if (keepScroll[k]) el.scrollTop = keepScroll[k]; });
+    UI.refreshIcons();
+    if (S.route === 'inbox') bindDraftEditor();
+  }
+
+  // ------------------------------------------------------------------ OVERVIEW
+  function kpi(id, label, value, sub, ic, tone) {
+    return '<button class="kpi" data-kpi="' + id + '"><div class="k-l">' + icon(ic) + esc(label) + '</div><div class="k-v" style="' + (tone ? 'color:var(--' + tone + ')' : '') + '">' + value + '</div><div class="k-s">' + esc(sub) + '</div></button>';
+  }
+  function bars(map, total, color) {
+    var keys = Object.keys(map).sort(function (a, b) { return map[b] - map[a]; });
+    if (!keys.length) return '<div class="muted small">No processed requests yet.</div>';
+    return keys.map(function (k) { return '<div class="bar-row"><span title="' + esc(k) + '" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(k) + '</span><div class="bar"><span style="width:' + Math.max(4, map[k] / total * 100) + '%;background:' + (color || 'var(--primary)') + '"></span></div><b>' + map[k] + '</b></div>'; }).join('');
+  }
+  VIEWS = {};
+  VIEWS.overview = function () {
+    var s = st(), reqs = s.requests;
+    var by = function (f) { return reqs.filter(f).length; };
+    var pendingApprovals = by(function (r) { return ['Pending Action Approval', 'Policy Exception Required', 'Pending Reply Approval', 'Data Validation Required'].indexOf(r.status) >= 0; });
+    var usage = s.ai.usage;
+    var cls = {}, stat = {};
+    reqs.forEach(function (r) { var k = intentLabel(r.primaryIntent); cls[k] = (cls[k] || 0) + 1; stat[r.status] = (stat[r.status] || 0) + 1; });
+    var h = '<div class="grid g4" style="margin-bottom:12px">' +
+      kpi('all', 'Incoming emails', s.inbox.length, 'Synthetic inbox', 'mail') +
+      kpi('unprocessed', 'Unprocessed', s.inbox.filter(function (e) { return !e.requestId; }).length, 'Not yet analysed', 'mail-question') +
+      kpi('q:approval', 'Pending approvals', pendingApprovals, 'Action / reply / data', 'clipboard-check', 'ok') +
+      kpi('q:Policy exception decision', 'Policy exceptions', by(function (r) { return r.status === 'Policy Exception Required'; }), 'Paula decides', 'shield-alert', 'warn') +
+      kpi('unknown', 'Identity issues', by(function (r) { return r.analysisJson && !verified(r); }), 'Unknown / rejected / multiple', 'user-x', 'err') +
+      kpi('completed', 'Completed', by(function (r) { return r.status === 'Completed' || r.status === 'No Action Required'; }), 'Sent or no action', 'check-circle-2') +
+      kpi('errors', 'Failed attempts', by(function (r) { return r.status === 'Processing Failed' || r.status === 'Manual Execution Failed'; }) + s.errors.filter(function (e) { return /PROCESSING_FAILED|AI_OUTPUT/.test(e.eventType); }).length, 'Processing + execution + AI validation', 'alert-octagon', 'err') +
+      kpi('ai', 'AI usage & cost', usage.calls ? '$' + usage.totalCost.toFixed(4) : '0 calls', (usage.calls ? usage.calls + ' calls · ' + usage.actualCalls + ' actual-usage' : 'Deterministic demo mode — no AI calls'), 'sparkles') +
+      '</div>';
+    h += '<div class="grid g3">' +
+      '<div class="card"><div class="card-h">' + icon('pie-chart') + 'Request volume by classification</div><div class="card-b">' + bars(cls, reqs.length || 1) + '</div></div>' +
+      '<div class="card"><div class="card-h">' + icon('activity') + 'Request status distribution</div><div class="card-b">' + bars(stat, reqs.length || 1, 'var(--ai)') + '</div></div>' +
+      '<div class="card"><div class="card-h">' + icon('siren') + 'Requires immediate attention</div><div class="card-b" style="padding:0">' +
+      (attention().length ? attention().map(function (a) { var e = emailFor(a[0]); return '<div class="dd-item" data-open="' + a[0].emailId + '">' + badge(a[1], /Identity|Failed|Stale/.test(a[1]) ? 'err' : 'warn') + ' <b>' + esc(e.fromName) + '</b><div class="small muted">' + esc(intentLabel(a[0].primaryIntent)) + ' · received ' + esc(UI.dt(e.receivedAt)) + '</div></div>'; }).join('') : '<div class="empty small">Nothing urgent.' + (s.inbox.some(function (e) { return !e.requestId; }) ? ' Process the inbox to analyse emails.' : '') + '</div>') + '</div></div>' +
+      '</div>';
+    h += '<div class="grid g3" style="margin-top:12px">' +
+      '<div class="card"><div class="card-h">' + icon('history') + 'Recent activity<button class="btn sm right" data-nav="logs">View all</button></div><div class="card-b" style="padding:0;max-height:300px;overflow:auto">' +
+      s.activity.slice(-12).reverse().map(function (l) { return '<div class="dd-item" style="cursor:default"><div class="row">' + sevBadge(l.severity) + '<span class="mono">' + esc(l.eventType) + '</span><span class="right faint small">' + UI.ago(l.timestamp) + '</span></div><div class="small muted">' + esc(l.message) + '</div></div>'; }).join('') + '</div></div>' +
+      '<div class="card"><div class="card-h">' + icon('plug') + 'Integration health<button class="btn sm right" data-nav="integrations">Manage</button></div><div class="card-b">' +
+      s.integrations.map(function (i) { return '<div class="row" style="padding:4px 0">' + esc(i.provider) + '<span class="right">' + connBadge(i.connectionStatus) + '</span></div>'; }).join('') +
+      '<div class="small muted" style="margin-top:6px">' + (s.mode === 'TEST' ? 'Test Mode — all scheduling data is synthetic.' : '') + '</div></div></div>' +
+      '<div class="card"><div class="card-h">' + icon('sparkles') + 'AI usage summary<button class="btn sm right" data-nav="ai">Configure</button></div><div class="card-b"><dl class="kv">' +
+      '<dt>Provider</dt><dd>' + esc(s.ai.providers[s.ai.provider].label) + ' · ' + esc(s.ai.model || '—') + '</dd><dt>Status</dt><dd>' + connBadge(s.ai.status) + (s.ai.enabled ? ' ' + badge('Enabled', 'ok') : ' ' + badge('Disabled', 'gray')) + '</dd>' +
+      '<dt>Processing mode</dt><dd>' + (s.ai.enabled && s.ai.status === 'Connected' ? badge('AI', 'ai') : badge('Deterministic demo (rules)', 'warn')) + '</dd>' +
+      '<dt>Calls</dt><dd>' + usage.calls + ' (' + usage.failures + ' failed)</dd><dt>Tokens</dt><dd>' + usage.inputTokens + ' in / ' + usage.outputTokens + ' out</dd>' +
+      '<dt>Cost (est.)</dt><dd>$' + usage.monthCost.toFixed(4) + ' this month · budget $' + s.ai.monthlyBudget + '</dd></dl>' +
+      '<div class="small faint" style="margin-top:6px">Token counts are actual only when the provider returns usage; cost is always an estimate from configured prices.</div></div></div></div>';
+    return h;
+  };
+  function sevBadge(s) { return badge(s || 'Info', s === 'Error' ? 'err' : s === 'Warning' ? 'warn' : 'gray'); }
+  function connBadge(s) {
+    var tone = s === 'Connected' ? 'ok' : /failed|denied|timeout|Invalid/i.test(s) ? 'err' : /untested/i.test(s) ? 'warn' : 'gray';
+    return badge(s || 'Not configured', tone);
+  }
+
+  // ------------------------------------------------------------------ INBOX
+  VIEWS.inbox = function () {
+    var s = st();
+    var list = s.inbox.filter(function (e) {
+      var r = reqFor(e.emailId);
+      return matchFilter(S.inboxFilter, e, r) && textMatch(S.search, [e.fromName, e.fromEmail, e.body, e.emailId, r ? r.requestId : '', r ? intentLabel(r.primaryIntent) : '']);
+    }).sort(function (a, b) { return (S.sort === 'desc' ? -1 : 1) * (new Date(a.receivedAt) - new Date(b.receivedAt)); });
+    if (!S.sel && list.length) S.sel = list[0].emailId;
+    var sel = s.inbox.filter(function (e) { return e.emailId === S.sel; })[0];
+    var nChecked = Object.keys(S.checked).filter(function (k) { return S.checked[k]; }).length;
+    var h = '<div class="inbox">';
+    // left
+    h += '<section class="pane"><div class="pane-h">' +
+      '<select class="input" style="width:auto;flex:1" data-change="inboxFilter" aria-label="Filter">' + FILTERS.map(function (f) { return '<option value="' + f[0] + '"' + (S.inboxFilter === f[0] ? ' selected' : '') + '>' + f[1] + '</option>'; }).join('') + '</select>' +
+      '<button class="btn icon-only" data-act="sort" data-tip="Sort by received date (' + (S.sort === 'desc' ? 'newest first' : 'oldest first') + ')">' + icon(S.sort === 'desc' ? 'arrow-down-wide-narrow' : 'arrow-up-narrow-wide') + '</button>' +
+      '<button class="btn icon-only" data-act="refresh" data-tip="Refresh inbox">' + icon('refresh-cw') + '</button></div>' +
+      '<div class="pane-h"><div class="search" style="margin:0;max-width:none">' + icon('search') + '<input data-input="search" value="' + esc(S.search) + '" placeholder="Search inbox"></div></div>' +
+      '<div class="pane-h"><button class="btn sm" data-act="process-selected"' + (nChecked && canReview() ? '' : ' disabled') + '>' + icon('play') + 'Process selected' + (nChecked ? ' (' + nChecked + ')' : '') + '</button>' +
+      '<button class="btn sm primary" data-act="process-all"' + (s.inbox.some(function (e) { return !e.requestId; }) && canReview() ? '' : ' disabled') + '>' + icon('zap') + 'Process all unprocessed</button></div>' +
+      '<div class="pane-b" data-keep-scroll="inbox-list">' + (list.length ? list.map(mailItem).join('') : UI.empty('inbox', 'No emails match', 'Try another filter.')) + '</div></section>';
+    // center
+    h += '<section class="pane center"><div class="pane-b" data-keep-scroll="inbox-center" style="padding:14px;background:var(--bg)">' + (sel ? centerPane(sel) : UI.empty('mail', 'Select an email')) + '</div></section>';
+    // right
+    h += '<section class="pane">' + (sel ? rightPane(sel) : '<div class="pane-b">' + UI.empty('bot', 'Assistant review', 'Select an email to review.') + '</div>') + '</section>';
+    return h + '</div>';
+  };
+  function mailItem(e) {
+    var r = reqFor(e.emailId);
+    var tags = [];
+    if (r && r.analysisJson) {
+      tags.push(badge(intentLabel(r.primaryIntent), 'ai', null, 'Classification (' + (r.aiMode === 'AI' ? 'AI' : 'rules — demo mode') + ')'));
+      tags.push(idBadge(r));
+      if (r.exception) tags.push(badge('Exception', 'warn', 'shield-alert'));
+      if (urgent(r, e)) tags.push(badge('< 48h', 'err', 'clock', 'Affected class is less than 48 hours after receipt'));
+      if (r.stale) tags.push(badge('Stale', 'err'));
+    }
+    tags.push(r ? UI.statusBadge(r.status) : badge('Unprocessed', 'gray'));
+    var sameSender = st().inbox.filter(function (x) { return x.fromEmail === e.fromEmail; }).length;
+    return '<div class="mail ' + (S.sel === e.emailId ? 'sel' : '') + '" data-sel="' + e.emailId + '">' +
+      '<input type="checkbox" data-check="' + e.emailId + '"' + (S.checked[e.emailId] ? ' checked' : '') + (r ? ' disabled title="Already processed"' : '') + ' aria-label="Select">' +
+      '<div style="min-width:0"><div class="top"><span class="from">' + esc(e.fromName) + '</span><span class="time">' + esc(UI.dt(e.receivedAt)) + '</span></div>' +
+      '<div class="small muted" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(e.fromEmail) + (sameSender > 1 ? ' · ' + sameSender + ' msgs from sender' : '') + '</div>' +
+      '<div class="prev">' + esc(e.subject || e.previewLabel) + '</div><div class="tags">' + tags.join('') + '</div></div></div>';
+  }
+  function centerPane(e) {
+    var r = reqFor(e.emailId);
+    var others = st().inbox.filter(function (x) { return x.fromEmail.toLowerCase() === e.fromEmail.toLowerCase() && x.emailId !== e.emailId; }).sort(function (a, b) { return new Date(a.receivedAt) - new Date(b.receivedAt); });
+    var latest = !others.some(function (x) { return new Date(x.receivedAt) > new Date(e.receivedAt); });
+    var h = '<div class="row wrap" style="margin-bottom:8px"><div class="src-label src-orig" style="margin:0;white-space:nowrap">' + icon('mail', 'icon-sm') + 'Original email · unaltered</div><span class="right"></span>' +
+      (latest ? badge('Latest message from sender', 'blue') : badge('Newer message exists', 'warn', 'alert-triangle')) +
+      '<button class="btn sm" disabled data-tip="' + (e.frontUrl ? 'Open in Front' : 'No verified Front URL — synthetic email (Test Mode)') + '">' + icon('external-link') + 'Open in Front</button></div>';
+    h += '<div class="email-orig"><dl class="eh"><dt>From</dt><dd><b>' + esc(e.fromName) + '</b> &lt;' + esc(e.fromEmail) + '&gt;</dd><dt>To</dt><dd>' + esc(e.toEmail) + '</dd>' +
+      '<dt>Received</dt><dd>' + esc(UI.dtz(e.receivedAt)) + '</dd><dt>Subject</dt><dd>' + (e.subject ? esc(e.subject) : '<span class="faint">Not available in sample</span>') + '</dd>' +
+      '<dt>IDs</dt><dd class="mono">' + esc(e.emailId) + ' · ' + esc(e.messageId) + ' ' + (e.synthetic ? badge('Synthetic', 'warn') : '') + (r ? ' · ' + esc(r.requestId) : '') + '</dd></dl>' +
+      '<div class="email-body">' + esc(e.body) + '</div></div>';
+    h += '<div style="margin-top:14px"><div class="src-label src-orig">' + icon('messages-square', 'icon-sm') + 'Conversation & related messages</div>';
+    if (!others.length) h += '<div class="small muted">No other messages from this sender. No conversation metadata is available in the sample.</div>';
+    else {
+      h += '<div class="banner warn" style="margin:0 0 8px">' + icon('alert-triangle') + '<div>No thread metadata is available in the sample. Messages below are grouped by sender only; relationships are inferred and must be confirmed.</div></div>';
+      others.forEach(function (x) {
+        var rr = reqFor(x.emailId);
+        h += '<div class="email-orig" style="margin-bottom:8px;cursor:pointer" data-sel="' + x.emailId + '"><div style="padding:8px 12px;display:flex;gap:8px;align-items:center;border-bottom:1px solid #F1F5F9"><b>' + esc(x.fromName) + '</b><span class="small muted">' + esc(UI.dtz(x.receivedAt)) + '</span>' +
+          (new Date(x.receivedAt) > new Date(e.receivedAt) ? badge('Later', 'blue') : badge('Earlier', 'gray')) + '<span class="right">' + (rr ? UI.statusBadge(rr.status) : badge('Unprocessed', 'gray')) + '</span></div>' +
+          '<div class="email-body" style="padding:8px 12px;font-size:12.5px">' + esc(x.body) + '</div></div>';
+      });
+    }
+    h += '</div>';
+    return h;
+  }
+
+  // ---- right pane
+  var TABS = [['summary', 'Summary'], ['student', 'Student'], ['policy', 'Policy'], ['actions', 'Actions'], ['reply', 'Reply'], ['activity', 'Activity']];
+  function rightPane(e) {
+    var r = reqFor(e.emailId);
+    if (!r) {
+      return '<div class="pane-b">' + UI.empty('bot', 'Not processed yet', 'Process this email to classify it, verify the sender, evaluate policies and prepare suggestions.') +
+        '<div style="text-align:center"><button class="btn primary" data-act="process-one" data-id="' + e.emailId + '"' + (canReview() ? '' : ' disabled') + '>' + icon('play') + 'Process email</button></div></div>';
+    }
+    var h = '<div class="tabs">' + TABS.map(function (t) {
+      var dot = '';
+      if (t[0] === 'policy' && r.analysisJson && r.analysisJson.policy.checks.some(function (c) { return c.status === 'Failed'; })) dot = '<span class="tdot" style="background:var(--err)"></span>';
+      if (t[0] === 'actions' && r.analysisJson) dot = '<span class="tdot" style="background:var(--ai)"></span>';
+      return '<button class="tab ' + (S.tab === t[0] ? 'active' : '') + '" data-tab="' + t[0] + '">' + t[1] + dot + '</button>';
+    }).join('') + '</div><div class="pane-b" data-keep-scroll="inbox-right">';
+    h += statusStrip(r);
+    if (r.status === 'Processing Failed') h += '<div class="banner err">' + icon('alert-octagon') + '<div><b>Processing failed.</b> ' + esc(r.error) + '<div style="margin-top:6px"><button class="btn sm" data-act="reprocess" data-id="' + r.requestId + '">Retry</button></div></div></div>';
+    if (r.stale) h += '<div class="banner err">' + icon('refresh-ccw') + '<div><b>Stale recommendation:</b> ' + esc(r.staleReason) + '. Previous approvals and drafts are invalid.<div style="margin-top:6px"><button class="btn sm primary" data-act="reprocess" data-id="' + r.requestId + '">Re-evaluate now</button></div></div></div>';
+    if (r.analysisJson) h += ({ summary: tabSummary, student: tabStudent, policy: tabPolicy, actions: tabActions, reply: tabReply, activity: tabActivity }[S.tab] || tabSummary)(r, e);
+    return h + '</div>';
+  }
+  function statusStrip(r) {
+    var rv = r.reviewJson || {};
+    var c1 = !!rv.checkpoint1, c2 = !!(rv.decision && r.actionApprovalValid), ex = rv.execution && /Completed|Not required/.test(rv.execution.status), c3 = !!(rv.reply && rv.reply.approvedAt && r.replyApprovalValid) || r.status === 'Completed';
+    var sent = !!(rv.reply && rv.reply.sentConfirmedAt);
+    function step(done, cur, label, ic) { return '<div class="' + (done ? 'done' : cur ? 'cur' : '') + '">' + icon(done ? 'check-circle-2' : ic, 'icon-sm') + label + '</div>'; }
+    return '<div class="row" style="margin:10px 10px 0">' + UI.statusBadge(r.status) + '<span class="small muted mono">' + esc(r.requestId) + '</span><span class="right small faint">Policy ' + esc(r.policyVersion) + ' · ' + esc(r.aiMode || '') + '</span></div>' +
+      '<div class="cp">' + step(c1, !c1, '1 Identity', 'user-check') + step(c2, c1 && !c2, '2 Action', 'clipboard-check') + step(ex, c2 && !ex, 'Execution', 'wrench') + step(c3, ex && !c3, '3 Reply', 'mail-check') + step(sent, c3 && !sent, 'Sent', 'send') + '</div>';
+  }
+  function section(id, title, body, opts) {
+    opts = opts || {};
+    var col = S.collapsedSecs[id];
+    return '<div class="section ' + (col ? 'collapsed' : '') + '"><div class="sh" data-sec="' + id + '">' + (opts.label || '') + esc(title) + '<span class="right">' + (opts.right || '') + icon(col ? 'chevron-down' : 'chevron-up', 'icon-sm') + '</span></div><div class="sb">' + body + '</div></div>';
+  }
+  function srcLabel(source) {
+    if (/^AI/.test(source)) return '<span class="src-label src-ai">' + icon('sparkles', 'icon-sm') + esc(source) + '</span>';
+    return '<span class="src-label src-rules">' + icon('cpu', 'icon-sm') + esc(source) + '</span>';
+  }
+
+  function tabSummary(r, e) {
+    var a = r.analysisJson, c = a.classification, idn = a.identity, stu = a.context && a.context.student;
+    var h = section('sum', 'Request summary', srcLabel(a.recommendation.source) + '<div style="font-size:13px">' + esc(a.recommendation.aiSummary || a.recommendation.summary) + '</div>' +
+      (a.recommendation.aiValidationErrors ? '<div class="banner err" style="margin:8px 0 0">' + icon('shield-x') + '<div>AI output failed validation and was discarded: ' + esc(a.recommendation.aiValidationErrors.join('; ')) + '</div></div>' : ''));
+    var ref = c.existingSessionRef;
+    h += section('cls', 'Classification & extraction', srcLabel(c.source) + '<dl class="kv">' +
+      '<dt>Primary intent</dt><dd>' + badge(intentLabel(c.primaryIntent), 'ai') + '</dd>' +
+      '<dt>Additional intents</dt><dd>' + ((c.additionalIntents || []).map(function (i) { return badge(intentLabel(i), 'gray'); }).join(' ') || '—') + '</dd>' +
+      '<dt>Language</dt><dd>' + (c.language === 'es' ? 'Spanish' : 'English') + (c.languageMixed ? ' (mixed)' : '') + '</dd>' +
+      '<dt>Existing session ref.</dt><dd>' + (ref ? esc(ref.text || '') + ' → ' + esc(ref.rangeStart ? ref.rangeStart + ' to ' + ref.rangeEnd : (ref.date || '?') + (ref.time ? ' ' + ref.time : ref.hourHint != null ? ' (hour ' + ref.hourHint + ', am/pm unstated)' : '')) : '—') + '</dd>' +
+      '<dt>Requested date / time</dt><dd>' + esc(c.requestedDate || '—') + ' ' + esc(c.requestedTime || '') + (c.requestedWindow ? ' · window: ' + esc(c.requestedWindow.label) : '') + '</dd>' +
+      (c.historicalRef ? '<dt>Historical reference</dt><dd>' + esc(c.historicalRef.text) + ' → ' + esc(c.historicalRef.date) + '</dd>' : '') +
+      '<dt>Reason</dt><dd>' + (c.reason ? '“' + esc(c.reason) + '”' : '—') + '</dd>' +
+      '<dt>Context</dt><dd>' + esc(c.context || '—') + '</dd>' +
+      '<dt>Missing information</dt><dd>' + ((c.missingInformation || []).map(esc).join('; ') || 'None') + '</dd>' +
+      '<dt>Withdrawn / auto-reply</dt><dd>' + (c.withdrawn ? 'Withdrawn' : 'No') + ' / ' + (c.automaticReply ? 'Automatic reply' : 'No') + '</dd>' +
+      '<dt>Human decision</dt><dd>' + (a.recommendation.humanDecisionRequired ? badge('Required', 'ok') : badge('Confirm only', 'gray')) + '</dd></dl>' +
+      ((c.ambiguities || []).length || (c.assumptions || []).length ? '<div class="banner warn" style="margin:8px 0 0">' + icon('help-circle') + '<div><b>Ambiguities & assumptions</b><ul class="steps">' + (c.ambiguities || []).concat(c.assumptions || []).map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul></div></div>' : ''));
+    // identity
+    var idh = '<div class="side-by-side"><div><h5>Original sender</h5><b>' + esc(e.fromName) + '</b><div class="small">' + esc(e.fromEmail) + '</div><div class="small muted">Normalised: ' + esc(idn.senderEmail) + '</div></div>' +
+      '<div><h5>Verified student</h5>' + (stu ? '<b>' + esc(stu.name) + '</b><div class="small">' + esc(stu.email) + '</div><div class="small mono">' + esc(stu.studentId) + '</div>' : '<span class="muted">No student bound</span>') + '</div></div>' +
+      '<dl class="kv" style="margin-top:8px"><dt>Status</dt><dd>' + idBadge(r) + '</dd><dt>Method</dt><dd>' + esc(idn.method || '') + '</dd>' + (idn.note ? '<dt>Reviewer note</dt><dd>' + esc(idn.note) + '</dd>' : '') + (idn.candidates > 1 ? '<dt>Candidates</dt><dd>' + idn.candidates + ' records share this address — details hidden</dd>' : '') + '</dl>';
+    var c1 = (r.reviewJson || {}).checkpoint1;
+    var dis = !canReview() || r.stale || ['Completed', 'No Action Required'].indexOf(r.status) >= 0;
+    idh += '<div class="row wrap" style="margin-top:10px">' +
+      '<button class="btn sm ok" data-act="verify" data-id="' + r.requestId + '"' + (verified(r) && !c1 && !dis ? '' : ' disabled') + '>' + icon('badge-check') + (c1 ? 'Verified by ' + esc(c1.by.split('@')[0]) : 'Verify identity & request') + '</button>' +
+      '<button class="btn sm" data-act="correct" data-id="' + r.requestId + '"' + (dis ? ' disabled' : '') + '>' + icon('user-cog') + 'Correct student</button>' +
+      '<button class="btn sm danger" data-act="reject-match" data-id="' + r.requestId + '"' + (verified(r) && !dis ? '' : ' disabled') + '>' + icon('user-x') + 'Reject match</button>' +
+      '<button class="btn sm" data-act="clarify" data-id="' + r.requestId + '"' + (dis ? ' disabled' : '') + '>' + icon('message-circle-question') + 'Request clarification</button></div>';
+    if (!verified(r)) idh += '<div class="banner err" style="margin:10px 0 0">' + icon('shield-x') + '<div>Student-specific recommendations are <b>blocked</b>. The assistant does not match by name. Investigate in Retool/Zoho, then use <b>Correct student</b>, or send a generic clarification.</div></div>';
+    h += section('idn', 'Checkpoint 1 — Identity & request', idh, { label: '<span class="dot" style="background:var(--ok)"></span>' });
+    if (a.related && (a.related.laterWithdrawal || a.related.priorRequest)) {
+      h += '<div class="banner warn">' + icon('git-merge') + '<div>' + (a.related.laterWithdrawal ? 'A later message (' + esc(a.related.laterWithdrawal.emailLabel) + ') appears to <b>withdraw</b> this request.' : 'This message appears to withdraw ' + esc(a.related.priorRequest.emailLabel) + '.') + ' Inferred from content — confirm before acting.</div></div>';
+    }
+    h += section('steps', 'Processing steps', '<ol class="steps small">' + (a.steps || []).map(function (s) { return '<li>' + esc(s.msg) + '</li>'; }).join('') + '</ol>', {});
+    return h;
+  }
+
+  function metaLine(m) { if (!m) return ''; return '<div class="meta">' + icon('database', 'icon-sm') + esc(m.source) + ' · retrieved ' + esc(UI.dt(m.retrievedAt)) + ' · ' + badge(m.validity, /Synthetic/.test(m.validity) ? 'warn' : /unknown|Unavailable/i.test(m.validity) ? 'err' : 'ok') + '</div>'; }
+
+  function tabStudent(r) {
+    var a = r.analysisJson, ctx = a.context;
+    if (!ctx) return '<div class="banner err">' + icon('lock') + '<div><b>No student records retrieved.</b> Identity is not verified, so no student-specific data is shown.</div></div>';
+    var s = ctx.student, p = a.policy, pol = st().policy;
+    var h = section('stu', 'Student', '<dl class="kv"><dt>Student ID</dt><dd class="mono">' + esc(s.studentId) + '</dd><dt>Name</dt><dd>' + esc(s.name) + '</dd><dt>Verified email</dt><dd>' + esc(s.email) + '</dd>' +
+      '<dt>Package</dt><dd>' + esc(s.packageName) + (s.isCouple ? ' ' + badge('Couple', 'blue') : '') + '</dd><dt>Remaining credits</dt><dd><b>' + s.credits + '</b></dd>' +
+      '<dt>Reschedules used</dt><dd>' + s.reschedulesUsed + ' of ' + pol.maxReschedules + ' permitted</dd><dt>Assigned coach</dt><dd>' + esc(s.coach) + '</dd></dl>' + metaLine(ctx.studentMeta) + metaLine(ctx.creditMeta));
+    var affected = {}; (p.affectedSessions || []).forEach(function (x) { affected[x.sessionId] = 1; });
+    h += section('book', 'Existing bookings', ctx.sessions.length ? '<table class="tbl"><tr><th>Session</th><th>When (ET)</th><th>Coach</th><th></th></tr>' + ctx.sessions.map(function (x) {
+      return '<tr><td class="mono">' + esc(x.sessionId) + '</td><td>' + esc(UI.dt(x.start)) + '</td><td>' + esc(x.coach) + '</td><td>' + (affected[x.sessionId] ? badge('Affected', 'err') : '') + '</td></tr>';
+    }).join('') + '</table>' + metaLine(ctx.sessions[0].meta) : '<div class="muted">No upcoming bookings.</div>');
+    h += section('req', 'Requested session & alternatives', (p.requestedSlot ? '<div class="row" style="margin-bottom:6px">' + badge('Requested', 'ai') + esc(p.requestedSlot.label) + ' · ' + (p.requestedSlot.available ? badge('Coach open', 'ok') : badge('Not in availability', 'err')) + (p.requestedSlot.duplicate ? badge('Duplicate booking', 'err') : '') + '</div>' : '<div class="muted small">No specific slot requested.</div>') +
+      (p.alternatives && p.alternatives.length ? '<div class="small muted" style="margin-top:6px">Alternative slots (' + esc(s.coach) + ', ≥ ' + pol.rescheduleNoticeHours + 'h notice):</div>' + p.alternatives.map(function (x) { return '<div>' + badge('Open', 'ok') + ' ' + esc(x.label) + '</div>'; }).join('') + metaLine(ctx.availability[0] && ctx.availability[0].meta) : ''));
+    h += section('mcal', 'Schedule view', miniCal(r));
+    if (ctx.history) h += '<div class="banner warn">' + icon('history') + '<div>Historical session records: ' + esc(ctx.historyMeta.validity) + '.</div></div>';
+    return h;
+  }
+  function miniCal(r) {
+    var a = r.analysisJson, ctx = a.context, p = a.policy;
+    var start = '2026-12-07', days = [];
+    for (var i = 0; i < 21; i++) { var d = new Date(Date.UTC(2026, 11, 7 + i)); days.push(d.toISOString().slice(0, 10)); }
+    var ev = {};
+    function add(iso, cls, txt) { var k = UI.etKey(iso).key; (ev[k] = ev[k] || []).push('<div class="ev ' + cls + '" title="' + esc(txt) + '">' + esc(UI.time(iso)) + ' ' + esc(txt) + '</div>'); }
+    var aff = {}; (p.affectedSessions || []).forEach(function (x) { aff[x.sessionId] = 1; });
+    ctx.sessions.forEach(function (x) { add(x.start, aff[x.sessionId] ? 'aff' : 'book', aff[x.sessionId] ? 'affected' : 'booked'); });
+    if (p.requestedSlot) add(p.requestedSlot.start, p.requestedSlot.duplicate ? 'conf' : 'req', p.requestedSlot.duplicate ? 'conflict' : 'requested');
+    (p.alternatives || []).forEach(function (x) { add(x.start, 'alt', 'open'); });
+    var recv = UI.etKey(a.email.receivedAt).key;
+    var h = '<div class="mcal">' + ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map(function (d) { return '<div class="h">' + d + '</div>'; }).join('');
+    days.forEach(function (k) { h += '<div class="d ' + (k === recv ? 'today' : '') + '"><span class="n">' + (+k.slice(8)) + '</span>' + (ev[k] || []).join('') + '</div>'; });
+    return h + '</div><div class="legend"><span><i style="background:#DBEAFE"></i>Booked</span><span><i style="background:#FEE2E2"></i>Affected</span><span><i style="background:#EEF2FF;outline:1px dashed #818CF8"></i>Requested</span><span><i style="background:#DCFCE7"></i>Coach open</span><span><i style="border:1px solid var(--primary)"></i>Received date</span></div>';
+  }
+
+  function checkIcon(s) { var m = { Passed: 'check-circle-2', Failed: 'x-circle', Warning: 'alert-triangle', Unknown: 'help-circle', 'Not applicable': 'minus-circle' }; return '<span class="st-' + s.split(' ')[0] + '">' + icon(m[s] || 'circle') + '</span>'; }
+  function tabPolicy(r) {
+    var p = r.analysisJson.policy, meta = st().policyMeta;
+    var h = section('chk', 'Policy validation', '<div class="row small muted" style="margin-bottom:4px">' + '<span class="src-label src-rules" style="margin:0">' + icon('cpu', 'icon-sm') + 'Deterministic rules engine</span><span class="right">Policy ' + esc(p.policyVersion) + (p.policyVersion !== meta.version ? ' ' + badge('Current is ' + meta.version, 'err') : '') + '</span></div>' +
+      p.checks.map(function (c) { return '<div class="check">' + checkIcon(c.status) + '<div><div>' + esc(c.label) + '</div><div class="d">' + esc(c.detail) + '</div>' + (c.policy ? '<div class="d" style="color:var(--warn)">Rule: ' + esc(c.policy) + '</div>' : '') + '</div>' + badge(c.status, { Passed: 'ok', Failed: 'err', Warning: 'warn' }[c.status] || 'gray') + '</div>'; }).join(''));
+    if (p.notices && p.notices.length) {
+      h += section('notice', 'Notice calculation', '<div class="small muted" style="margin-bottom:6px">From original receipt (' + esc(UI.dtz(r.analysisJson.email.receivedAt)) + ') to each affected session.</div><table class="tbl"><tr><th>Session</th><th>Notice</th><th>Required</th><th></th></tr>' +
+        p.notices.map(function (n) { return '<tr><td>' + esc(n.label) + '</td><td><b>' + esc(n.display) + '</b></td><td>' + n.requiredHours + 'h</td><td>' + (n.timely ? badge('Timely', 'ok') : badge('Late', 'err')) + '</td></tr>'; }).join('') + '</table>');
+    }
+    var c = p.creditImpact;
+    if (c) {
+      h += section('credit', 'Credit impact preview', '<div class="banner ai" style="margin:0 0 8px">' + icon('info') + '<div><b>PROPOSAL ONLY.</b> Projected credits are not an updated balance. The assistant never changes balances — Paula reconciles in Zoho.</div></div>' +
+        '<div class="credit"><div><span class="small muted">Current credits</span><b>' + (c.current == null ? '—' : c.current) + '</b></div><div><span class="small muted">Proposed adjustment</span><b>' + (c.adjustment == null ? 'TBD' : (c.adjustment > 0 ? '+' : '') + c.adjustment) + '</b></div><div><span class="small muted">Projected (proposal)</span><b>' + (c.projected == null ? 'TBD' : c.projected) + '</b></div></div>' +
+        '<div class="small" style="margin-top:8px"><b>Reason:</b> ' + esc(c.reason) + '</div>' + (c.perSession ? '<ul class="steps small">' + c.perSession.map(function (s) { return '<li>' + esc(s.label) + ' — ' + esc(s.notice) + ' → ' + (s.adjustment ? '+1 (timely)' : '0 (late — consumed)') + '</li>'; }).join('') + '</ul>' : '') +
+        (c.source ? '<div class="meta">Source: ' + esc(c.source) + ' · ' + esc(c.validity) + '</div>' : '') + (p.rescheduleProjection ? '<div class="small" style="margin-top:6px">Reschedule count: ' + p.rescheduleProjection.current + ' → ' + p.rescheduleProjection.projected + ' of ' + p.rescheduleProjection.max + ' (proposal)</div>' : ''));
+    }
+    return h;
+  }
+
+  function tabActions(r) {
+    var a = r.analysisJson, rec = a.recommendation, rv = r.reviewJson || {};
+    var h = '<div class="banner ai">' + icon('sparkles') + '<div>Suggestions only. ' + esc(rec.source) + '. Approving records an internal decision — it does <b>not</b> change Retool, Zoho or send anything.</div></div>';
+    rec.cards.forEach(function (c, i) {
+      h += '<div class="action-card" style="margin:10px"><div class="ah">' + icon(i === 0 ? 'target' : 'plus-circle') + '<b>' + esc(i === 0 ? 'Suggested: ' + c.recommendedAction : c.recommendedAction) + '</b><span class="right">' + (c.requiresExecution ? badge('Manual execution', 'blue') : badge('No system change', 'gray')) + '</span></div><div class="ab"><dl class="kv">' +
+        '<dt>Reason</dt><dd>' + esc(c.reason) + '</dd>' + (c.policy ? '<dt>Applicable policy</dt><dd>' + esc(c.policy) + '</dd>' : '') + '<dt>Student</dt><dd>' + esc(c.student) + '</dd>' +
+        (c.sessions.length ? '<dt>Affected session</dt><dd>' + c.sessions.map(esc).join('<br>') + '</dd>' : '') + '<dt>Proposed change</dt><dd>' + esc(c.proposedChange) + '</dd>' +
+        (c.creditImpact ? '<dt>Credit impact</dt><dd>' + (c.creditImpact.adjustment == null ? 'Pending decision' : (c.creditImpact.adjustment >= 0 ? '+' : '') + c.creditImpact.adjustment + ' → ' + c.creditImpact.projected + ' (proposal)') + '</dd>' : '') +
+        (c.alternatives.length ? '<dt>Alternatives</dt><dd>' + c.alternatives.map(esc).join('<br>') + '</dd>' : '') + '<dt>Human decision</dt><dd><b class="src-human" style="color:var(--ok)">' + esc(c.humanDecision) + '</b></dd>' +
+        (c.missingInfo.length ? '<dt>Missing info</dt><dd>' + c.missingInfo.map(esc).join('; ') + '</dd>' : '') + '</dl>' +
+        (c.warnings.length ? '<div class="banner warn" style="margin:8px 0 0">' + icon('alert-triangle') + '<ul class="steps">' + c.warnings.map(function (w) { return '<li>' + esc(w) + '</li>'; }).join('') + '</ul></div>' : '') +
+        (c.manualSteps.length ? '<div style="margin-top:8px"><div class="small muted">Expected manual steps for Paula</div><ol class="steps">' + c.manualSteps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('') + '</ol></div>' : '') + '</div></div>';
+    });
+    if (rec.aiRationale) h += '<div class="banner ai">' + icon('sparkles') + '<div><b>AI rationale:</b> ' + esc(rec.aiRationale) + '</div></div>';
+    h += decisionPanel(r);
+    if (rv.execution && rv.execution.status !== 'Not required' && rv.decision) h += executionPanel(r);
+    return h;
+  }
+  function decisionPanel(r) {
+    var a = r.analysisJson, rv = r.reviewJson || {}, f = a.policy.flags || {};
+    var c1 = !!rv.checkpoint1, closed = ['Completed', 'No Action Required', 'Processing', 'New', 'Reply Approved', 'Pending Manual Sending'].indexOf(r.status) >= 0;
+    var can = canReview() && !closed && !r.stale;
+    var dec = rv.decision;
+    var h = '';
+    if (dec) h += '<div class="banner ' + (r.actionApprovalValid ? 'info' : 'err') + '" style="margin:0 0 8px">' + icon(r.actionApprovalValid ? 'check-circle-2' : 'alert-octagon') + '<div><b>Decision recorded:</b> ' + esc(dec.decision) + (dec.editedAction ? ' → ' + esc(actionTitle(dec.editedAction.key)) + ' (“' + esc(dec.editedAction.description) + '”)' : '') + ' by ' + esc(dec.by) + ' · ' + esc(UI.dt(dec.at)) + (dec.note ? '<br>Note: ' + esc(dec.note) : '') + (r.actionApprovalValid ? '' : '<br><b>Approval invalidated by a material change.</b>') + '</div></div>';
+    if (!c1 && verified(r)) h += '<div class="small" style="color:var(--warn);margin-bottom:8px">' + icon('lock', 'icon-sm') + ' Complete Checkpoint 1 (Summary tab → Verify identity & request) before approving.</div>';
+    function b(dec, label, cls, ic, enabled, tip) { return '<button class="btn sm ' + cls + '" data-act="decide" data-dec="' + dec + '" data-id="' + r.requestId + '"' + (can && enabled ? '' : ' disabled') + (tip ? ' data-tip="' + esc(tip) + '"' : '') + '>' + icon(ic) + label + '</button>'; }
+    var ok1 = c1 && verified(r);
+    h += '<div class="row wrap">' +
+      b('approve', 'Approve suggested action', 'ok', 'check', ok1 && !f.exceptionRequired && !(f.duplicate && a.recommendation.primaryKey === 'APPROVE_RESCHEDULE'), f.exceptionRequired ? 'Exception pending — use Approve policy exception' : '') +
+      b('approve_exception', 'Approve policy exception', 'ok', 'shield-check', ok1 && f.exceptionRequired) +
+      b('edit', 'Edit action', '', 'pencil', ok1) + b('reject', 'Reject action', 'danger', 'x', ok1) +
+      b('clarify', 'Request clarification', '', 'message-circle-question', true) + b('escalate', 'Escalate', '', 'arrow-up-right', true) +
+      b('no_action', 'Confirm no action', '', 'circle-slash', ok1) + '</div>';
+    return section('dec', 'Checkpoint 2 — Suggested action decision', h, { label: '<span class="dot" style="background:var(--ok)"></span>' });
+  }
+  function executionPanel(r) {
+    var rv = r.reviewJson, ex = rv.execution, out = ex.outcome || {};
+    var editable = ['Pending Manual Execution', 'Manual Execution Failed'].indexOf(r.status) >= 0 && canReview();
+    var h = '<div class="banner info" style="margin:0 0 8px">' + icon('wrench') + '<div>Paula performs these steps herself in Retool, Zoho and WhatsApp, then records the actual outcome here. A failed or unconfirmed update cannot produce a success email.</div></div>' +
+      '<div id="exec-form">' + ex.tasks.map(function (t) { return '<label class="row" style="padding:3px 0"><input type="checkbox" name="task_' + t.id + '"' + (t.done ? ' checked' : '') + (editable ? '' : ' disabled') + '> ' + esc(t.label) + (t.required ? ' <span class="faint small">required</span>' : '') + '</label>'; }).join('') +
+      '<div class="hr"></div><div class="grid g2">' +
+      '<div class="field"><label class="f">Execution status</label><select class="input" name="status"' + (editable ? '' : ' disabled') + '>' + ['Pending manual execution', 'In progress', 'Completed', 'Failed', 'Escalated'].map(function (s) { return '<option' + (ex.status === s ? ' selected' : '') + '>' + s + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label class="f">Actual session date & time (ET)</label><input class="input" type="datetime-local" name="actualSessionLocal" value="' + esc(out.actualSessionStart ? localVal(out.actualSessionStart) : '') + '"' + (editable ? '' : ' disabled') + '></div>' +
+      '<div class="field"><label class="f">Actual credit adjustment</label><input class="input" type="number" step="1" name="actualCreditAdjustment" value="' + esc(out.actualCreditAdjustment == null ? '' : out.actualCreditAdjustment) + '"' + (editable ? '' : ' disabled') + '></div>' +
+      '<div class="field"><label class="f">Verified balance in Zoho (optional)</label><input class="input" type="number" step="1" name="verifiedBalance" value="' + esc(out.verifiedBalance == null ? '' : out.verifiedBalance) + '"' + (editable ? '' : ' disabled') + '></div></div>' +
+      '<div class="field"><label class="f">Actual action completed</label><input class="input" name="actualAction" value="' + esc(out.actualAction || '') + '" placeholder="e.g. Cancelled Dec 16 and Dec 23 in Retool; Zoho now shows 10"' + (editable ? '' : ' disabled') + '></div>' +
+      '<div class="field"><label class="f">Notes</label><textarea class="input" rows="2" name="notes"' + (editable ? '' : ' disabled') + '>' + esc(out.notes || '') + '</textarea></div>' +
+      '<div class="row"><span class="small muted">Status: ' + badge(ex.status, ex.status === 'Completed' ? 'ok' : ex.status === 'Failed' ? 'err' : 'blue') + (out.completedAt ? ' · completed ' + esc(UI.dt(out.completedAt)) : '') + '</span><button class="btn sm primary right" data-act="save-exec" data-id="' + r.requestId + '"' + (editable ? '' : ' disabled') + '>' + icon('save') + 'Record outcome</button></div></div>';
+    return section('exec', 'Manual execution tracking', h, { label: '<span class="dot" style="background:var(--primary)"></span>' });
+  }
+  function localVal(iso) {
+    var p = {}; new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(iso)).forEach(function (x) { p[x.type] = x.value; });
+    return p.year + '-' + p.month + '-' + p.day + 'T' + p.hour + ':' + p.minute;
+  }
+
+  function tabReply(r, e) {
+    var a = r.analysisJson, d = r.currentDraft, rv = r.reviewJson || {};
+    if (a.classification.automaticReply) return '<div class="banner info">' + icon('mail-x') + '<div>Automatic reply — no response is suggested. Confirm “no action” in Suggested Actions.</div></div>';
+    var finalAllowed = ['Pending Final Reply', 'Pending Reply Approval', 'Manual Execution Failed', 'Reply Approved', 'Pending Manual Sending'].indexOf(r.status) >= 0;
+    var can = canReview() && !r.stale && r.status !== 'Completed';
+    var text = d ? (S.draftEdits[r.requestId] != null ? S.draftEdits[r.requestId] : d.text) : '';
+    var v = d && d.validationJson;
+    var h = '<div class="section"><div class="sh">' + icon('mail', 'icon-sm') + 'Original email<span class="right small faint">' + esc(UI.dtz(e.receivedAt)) + '</span></div><div class="sb small" style="white-space:pre-wrap;max-height:110px;overflow:auto">' + esc(e.body) + '</div></div>';
+    h += '<div class="section"><div class="sh">' + icon('pen-line', 'icon-sm') + 'Suggested reply' + (d ? '<span class="right">' + badge(d.stage === 'FINAL' ? 'FINAL DRAFT' : 'INITIAL DRAFT', d.stage === 'FINAL' ? 'ok' : 'ai') + '</span>' : '') + '</div><div class="sb">';
+    if (d) {
+      h += '<div class="row wrap small muted" style="margin-bottom:6px">' + srcLabel(d.source).replace('src-label', 'src-label" style="margin:0') + '<span>v' + d.version + ' · ' + (d.language === 'es' ? 'Spanish' : 'English') + ' · ' + esc(UI.dt(d.createdAt)) + '</span>' +
+        '<span class="right">' + (d.approved && r.replyApprovalValid ? badge('Approved', 'ok', 'check') : d.stage === 'FINAL' ? badge('Needs final approval', 'warn') : badge('Initial — not sendable', 'gray', null, 'Initial drafts explain options or pending decisions. Generate the final draft after recording the actual outcome.')) + '</span></div>';
+      if (v && !v.ok) h += '<div class="banner err" style="margin:0 0 8px">' + icon('shield-x') + '<div>' + v.errors.map(esc).join('<br>') + '</div></div>';
+      if (v && v.warnings && v.warnings.length) h += '<div class="banner warn" style="margin:0 0 8px">' + icon('alert-triangle') + '<div>' + v.warnings.map(esc).join('<br>') + '</div></div>';
+      h += '<div class="draft-box"><textarea class="input" id="draft-editor" data-req="' + r.requestId + '"' + (can && !(d.approved && r.replyApprovalValid) ? '' : ' readonly') + ' aria-label="Reply editor">' + esc(text) + '</textarea></div>' +
+        '<div class="row wrap" style="margin-top:8px">' +
+        '<button class="btn sm" data-act="save-draft" data-id="' + r.requestId + '"' + (can ? '' : ' disabled') + '>' + icon('save') + 'Save edits</button>' +
+        '<button class="btn sm ai" data-act="revise" data-ins="concise" data-id="' + r.requestId + '"' + (can ? '' : ' disabled') + '>More concise</button>' +
+        '<button class="btn sm ai" data-act="revise" data-ins="empathetic" data-id="' + r.requestId + '"' + (can ? '' : ' disabled') + '>More empathetic</button>' +
+        '<button class="btn sm ai" data-act="revise" data-ins="professional" data-id="' + r.requestId + '"' + (can ? '' : ' disabled') + '>More professional</button>' +
+        '<select class="input" style="width:auto;height:26px" data-act-change="lang" data-id="' + r.requestId + '"' + (can ? '' : ' disabled') + ' aria-label="Reply language"><option value="en"' + (d.language === 'en' ? ' selected' : '') + '>English</option><option value="es"' + (d.language === 'es' ? ' selected' : '') + '>Español</option></select>' +
+        '<button class="btn sm" data-act="copy" data-id="' + r.requestId + '">' + icon('copy') + 'Copy</button></div>';
+    } else {
+      h += '<div class="muted small">No current draft' + (rv.decision ? ' — the previous draft was invalidated by a later decision or outcome.' : '.') + '</div>';
+    }
+    h += '<div class="hr"></div><div class="row wrap">' +
+      '<button class="btn sm" data-act="gen" data-stage="INITIAL" data-id="' + r.requestId + '"' + (can && !finalAllowed ? '' : ' disabled') + '>' + icon('wand-2') + (d && d.stage === 'INITIAL' ? 'Regenerate initial' : 'Generate initial') + '</button>' +
+      '<button class="btn sm primary" data-act="gen" data-stage="FINAL" data-id="' + r.requestId + '"' + (can && finalAllowed ? '' : ' disabled') + ' data-tip="Available after Paula records her decision and the actual outcome">' + icon('wand-2') + (d && d.stage === 'FINAL' ? 'Regenerate final' : 'Generate final draft') + '</button>' +
+      '<button class="btn sm ok" data-act="approve-draft" data-id="' + r.requestId + '"' + (can && r.status === 'Pending Reply Approval' && d && d.stage === 'FINAL' && v && v.ok ? '' : ' disabled') + '>' + icon('check') + 'Approve reply</button>' +
+      '<button class="btn sm" disabled data-tip="No verified Front URL (synthetic email)">' + icon('external-link') + 'Open in Front</button></div>';
+    if (r.status === 'Pending Manual Sending') {
+      h += '<div class="banner info" style="margin:10px 0 0">' + icon('send') + '<div><b>The assistant never sends email.</b> Copy the approved text, send it from Front yourself, then confirm here.<div class="row" style="margin-top:6px"><button class="btn sm" data-act="copy" data-id="' + r.requestId + '">' + icon('copy') + 'Copy approved reply</button><button class="btn sm ok" data-act="sent" data-id="' + r.requestId + '">' + icon('check-check') + 'I sent it manually in Front</button></div></div></div>';
+    }
+    h += '</div></div>';
+    if (r.drafts && r.drafts.length > 1) {
+      h += section('versions', 'Draft history', '<table class="tbl"><tr><th>v</th><th>Stage</th><th>Source</th><th>Created</th><th>State</th></tr>' + r.drafts.slice().reverse().map(function (x) { return '<tr><td>' + x.version + '</td><td>' + x.stage + '</td><td class="small">' + esc(x.source) + '</td><td class="small">' + esc(UI.dt(x.createdAt)) + '</td><td>' + (x.valid ? badge('Current', 'blue') : '<span class="small faint">' + esc(x.invalidatedReason) + '</span>') + '</td></tr>'; }).join('') + '</table>');
+    }
+    return h;
+  }
+
+  function tabActivity(r) {
+    var rv = r.reviewJson || {};
+    var logs = st().activity.filter(function (l) { return l.requestId === r.requestId; }).reverse();
+    var h = section('hist', 'Review history', (rv.history || []).length ? '<table class="tbl">' + rv.history.slice().reverse().map(function (x) { return '<tr><td class="small faint" style="white-space:nowrap">' + esc(UI.dt(x.at)) + '</td><td><b>' + esc(x.event) + '</b><div class="small muted">' + esc(x.detail) + '</div></td><td class="small">' + esc(x.by) + '</td></tr>'; }).join('') + '</table>' : '<div class="muted small">No human decisions yet.</div>');
+    h += section('appr', 'Approvals', (r.approvals || []).length ? '<table class="tbl"><tr><th>CP</th><th>Decision</th><th>Reviewer</th><th>Valid</th></tr>' + r.approvals.slice().reverse().map(function (x) { return '<tr><td>' + x.checkpoint + '</td><td>' + esc(x.decision) + '<div class="small faint">' + esc(UI.dt(x.createdAt)) + '</div></td><td class="small">' + esc(x.reviewer) + '</td><td>' + (x.valid ? badge('Valid', 'ok') : badge('Invalidated', 'err', null, x.invalidatedReason)) + '</td></tr>'; }).join('') + '</table>' : '<div class="muted small">None.</div>');
+    h += section('logs', 'System log', logs.map(function (l) { return '<div style="padding:5px 0;border-bottom:1px solid #F1F5F9"><div class="row">' + sevBadge(l.severity) + '<span class="mono">' + esc(l.eventType) + '</span><span class="right small faint">' + esc(UI.dt(l.timestamp)) + '</span></div><div class="small muted">' + esc(l.message) + '</div></div>'; }).join('') || '<div class="muted small">No entries.</div>');
+    return h;
+  }
+
+  // ------------------------------------------------------------------ REVIEW QUEUE
+  var QUEUE_CATS = ['Identity verification', 'Standard action approval', 'Policy exception decision', 'Missing information', 'Credit investigation', 'Final email approval', 'Manual execution confirmation', 'Escalation'];
+  VIEWS.queue = function () {
+    var rows = st().requests.filter(function (r) { var c = queueCategory(r); return c && (S.queueFilter === 'all' || S.queueFilter === c || (S.queueFilter === 'approval' && /approval|exception|Missing/.test(c))); })
+      .filter(function (r) { var e = emailFor(r); var s = r.studentId ? student(r.studentId) : null; return textMatch(S.queueSearch, [e.fromName, e.fromEmail, r.requestId, s ? s.name : '', intentLabel(r.primaryIntent)]); })
+      .sort(function (a, b) { return new Date(emailFor(a).receivedAt) - new Date(emailFor(b).receivedAt); });
+    var countBy = {}; st().requests.forEach(function (r) { var c = queueCategory(r); if (c) countBy[c] = (countBy[c] || 0) + 1; });
+    var h = '<div class="toolbar"><select class="input" style="width:auto" data-change="queueFilter"><option value="all">All review items</option>' + QUEUE_CATS.map(function (c) { return '<option value="' + c + '"' + (S.queueFilter === c ? ' selected' : '') + '>' + c + ' (' + (countBy[c] || 0) + ')</option>'; }).join('') + '</select>' +
+      '<div class="search" style="margin:0">' + icon('search') + '<input data-input="queueSearch" value="' + esc(S.queueSearch) + '" placeholder="Search queue"></div><span class="small muted right">' + icon('info', 'icon-sm') + ' No bulk approval — each scheduling decision is reviewed individually.</span></div>';
+    if (!rows.length) return h + '<div class="card">' + UI.empty('list-checks', 'Queue is empty', st().inbox.some(function (e) { return !e.requestId; }) ? 'Process emails in the Scheduling Inbox first.' : 'Nothing awaiting review.') + '</div>';
+    h += '<div class="tbl-wrap"><table class="tbl"><tr><th>Student</th><th>Request category</th><th>Classification</th><th>Received</th><th>Review status</th><th>Warnings</th><th>Assigned</th><th>Last updated</th></tr>' + rows.map(function (r) {
+      var e = emailFor(r), s = r.studentId ? student(r.studentId) : null;
+      return '<tr class="click" data-open="' + r.emailId + '"><td><b>' + esc(s ? s.name : e.fromName) + '</b><div class="small muted">' + esc(s ? s.studentId : e.fromEmail + ' (unverified)') + '</div></td><td>' + badge(queueCategory(r), /Identity|Escalation/.test(queueCategory(r)) ? 'err' : /exception|Missing|Credit/.test(queueCategory(r)) ? 'warn' : 'ok') + '</td><td>' + esc(intentLabel(r.primaryIntent)) + '</td><td class="small">' + esc(UI.dt(e.receivedAt)) + '</td><td>' + UI.statusBadge(r.status) + (r.stale ? ' ' + badge('Stale', 'err') : '') + '</td><td>' + (r.warnings ? badge(r.warnings + ' flagged', 'warn') : '—') + '</td><td>' + esc(r.assignedReviewer || 'Paula') + '</td><td class="small">' + esc(UI.ago(r.updatedAt)) + '</td></tr>';
+    }).join('') + '</table></div>';
+    return h;
+  };
+
+  // ------------------------------------------------------------------ PROCESSED
+  VIEWS.processed = function () {
+    var rows = st().requests.filter(function (r) { var e = emailFor(r); var s = r.studentId ? student(r.studentId) : null; return textMatch(S.procSearch, [r.requestId, r.emailId, e.fromName, s ? s.name : '', r.status, intentLabel(r.primaryIntent)]); })
+      .sort(function (a, b) { return new Date(b.updatedAt) - new Date(a.updatedAt); });
+    var h = '<div class="toolbar"><div class="search" style="margin:0">' + icon('search') + '<input data-input="procSearch" value="' + esc(S.procSearch) + '" placeholder="Search requests"></div><button class="btn right" data-act="export-requests">' + icon('download') + 'Export CSV</button></div>';
+    if (!rows.length) return h + '<div class="card">' + UI.empty('archive', 'No requests yet', 'Process emails in the Scheduling Inbox.') + '</div>';
+    h += '<div class="tbl-wrap"><table class="tbl"><tr><th>Request</th><th>Email</th><th>Student</th><th>Classification</th><th>Suggested</th><th>Approved</th><th>Execution</th><th>Email approval</th><th>Status</th><th>Reviewer</th><th>Processed</th><th>Policy</th></tr>' + rows.map(function (r) {
+      var rv = r.reviewJson || {}, a = r.analysisJson || {}, s = r.studentId ? student(r.studentId) : null;
+      return '<tr class="click" data-history="' + r.requestId + '"><td class="mono">' + esc(r.requestId) + '</td><td class="mono">' + esc(r.emailId) + '</td><td>' + esc(s ? s.name : (a.identity ? a.identity.status : '—')) + '</td><td>' + esc(intentLabel(r.primaryIntent)) + '</td><td class="small">' + esc(a.recommendation ? actionTitle(a.recommendation.primaryKey) : '—') + '</td>' +
+        '<td class="small">' + esc(rv.decision ? (rv.decision.editedAction ? actionTitle(rv.decision.editedAction.key) : rv.decision.decision) : '—') + '</td><td>' + (rv.execution ? badge(rv.execution.status, rv.execution.status === 'Completed' ? 'ok' : rv.execution.status === 'Failed' ? 'err' : 'gray') : '—') + '</td>' +
+        '<td>' + (rv.reply && rv.reply.approvedAt ? badge('v' + rv.reply.approvedVersion + (rv.reply.sentConfirmedAt ? ' · sent' : ''), 'ok') : '—') + '</td><td>' + UI.statusBadge(r.status) + '</td><td class="small">' + esc(rv.decision ? rv.decision.by : '—') + '</td><td class="small">' + esc(UI.dt(r.updatedAt)) + '</td><td>' + esc(r.policyVersion || '') + '</td></tr>';
+    }).join('') + '</table></div>';
+    return h;
+  };
+  function showHistory(id) {
+    var r = st().requests.filter(function (x) { return x.requestId === id; })[0];
+    var rv = r.reviewJson || {};
+    var ex = st().executionHistory.filter(function (x) { return x.requestId === id; });
+    UI.modal({
+      title: 'Decision history — ' + id, wide: true, icon: 'history',
+      body: '<table class="tbl">' + ((rv.history || []).map(function (h) { return '<tr><td class="small faint">' + esc(UI.dt(h.at)) + '</td><td><b>' + esc(h.event) + '</b><div class="small muted">' + esc(h.detail) + '</div></td><td class="small">' + esc(h.by) + '</td></tr>'; }).join('') || '<tr><td class="muted">No decisions yet.</td></tr>') + '</table>' +
+        (ex.length ? '<h4>Execution records</h4><table class="tbl">' + ex.map(function (x) { return '<tr><td class="small">' + esc(UI.dt(x.createdAt)) + '</td><td>' + esc(x.status) + '</td><td class="small">' + esc((x.outcomeJson && x.outcomeJson.actualAction) || '') + '</td><td class="small">' + esc(x.reviewer) + '</td></tr>'; }).join('') + '</table>' : ''),
+      actions: [{ label: 'Open in review workspace', cls: 'primary', onClick: function () { openRequest(r.emailId, 'activity'); } }, { label: 'Close' }]
+    });
+  }
+
+  // ------------------------------------------------------------------ STUDENTS
+  VIEWS.students = function () {
+    var s = st();
+    var rows = s.students.filter(function (x) { return textMatch(S.stuSearch, [x.name, x.email, x.studentId, x.coach]); });
+    var h = '<div class="toolbar"><div class="search" style="margin:0">' + icon('search') + '<input data-input="stuSearch" value="' + esc(S.stuSearch) + '" placeholder="Search students"></div>' +
+      '<span class="right">' + (s.mode === 'TEST' ? badge('Test Mode — synthetic records' + (isAdmin() ? ' (editable by admin)' : ''), 'warn') : badge('Read-only', 'gray', 'lock')) + '</span></div>';
+    h += '<div class="tbl-wrap"><table class="tbl"><tr><th>Student</th><th>Email</th><th>ID</th><th>Package</th><th>Credits</th><th>Reschedules</th><th>Coach</th><th>Upcoming sessions</th><th>Source</th><th>Last synced</th><th></th></tr>' + rows.map(function (x) {
+      var ses = s.sessions.filter(function (y) { return y.studentId === x.studentId && y.status === 'Booked'; }).sort(function (a, b) { return new Date(a.start) - new Date(b.start); });
+      return '<tr><td><b>' + esc(x.name) + '</b></td><td>' + esc(x.email) + '</td><td class="mono">' + esc(x.studentId) + '</td><td>' + esc(x.packageName) + '</td><td><b>' + x.credits + '</b></td><td>' + x.reschedulesUsed + ' / ' + s.policy.maxReschedules + '</td><td>' + esc(x.coach) + '</td>' +
+        '<td class="small">' + ses.map(function (y) { return esc(UI.dt(y.start)); }).join('<br>') + '</td><td class="small">' + esc(x.sourceSystem) + '</td><td class="small">' + esc(UI.dt(x.lastSyncedAt)) + '</td>' +
+        '<td>' + (s.mode === 'TEST' && isAdmin() && x.synthetic ? '<button class="btn sm" data-act="edit-student" data-id="' + x.studentId + '">' + icon('pencil') + 'Edit</button>' : '') + '</td></tr>';
+    }).join('') + '</table></div><div class="small muted" style="margin-top:8px">' + icon('info', 'icon-sm') + ' In Connected Mode this directory is read-only. Google Sheets freshness is unconfirmed — treat Sheets-sourced values as unverified.</div>';
+    return h;
+  };
+
+  // ------------------------------------------------------------------ CALENDAR
+  VIEWS.calendar = function () {
+    var s = st();
+    var mon = S.calWeek, days = [];
+    for (var i = 0; i < 7; i++) { var d = new Date(mon + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + i); days.push(d.toISOString().slice(0, 10)); }
+    var hours = []; for (var hh = 8; hh <= 17; hh++) hours.push(hh);
+    var cell = {};
+    function put(iso, cls, txt, tip) { var k = UI.etKey(iso); var key = k.key + '|' + k.h; (cell[key] = cell[key] || []).push('<div class="ev ' + cls + '" title="' + esc(tip || txt) + '">' + esc(txt) + '</div>'); }
+    var stuById = {}; s.students.forEach(function (x) { stuById[x.studentId] = x; });
+    s.sessions.forEach(function (x) {
+      if (x.status !== 'Booked') return;
+      if (S.calStudent && x.studentId !== S.calStudent) return;
+      if (S.calCoach && x.coach !== S.calCoach) return;
+      put(x.start, 'book', stuById[x.studentId].name.split(' ')[0] + ' · ' + x.coach, 'Booked: ' + stuById[x.studentId].name + ' with ' + x.coach);
+    });
+    s.availability.forEach(function (x) { if (S.calCoach && x.coach !== S.calCoach) return; if (S.calStudent && stuById[S.calStudent].coach !== x.coach) return; put(x.start, 'alt', 'Open · ' + x.coach); });
+    s.requests.forEach(function (r) {
+      var p = r.analysisJson && r.analysisJson.policy;
+      if (!p || ['Completed', 'No Action Required'].indexOf(r.status) >= 0 || !r.studentId) return;
+      if (S.calStudent && r.studentId !== S.calStudent) return;
+      var nm = stuById[r.studentId].name.split(' ')[0];
+      if (p.requestedSlot && (!S.calCoach || p.requestedSlot.coach === S.calCoach)) put(p.requestedSlot.start, p.requestedSlot.duplicate ? 'conf' : 'req', (p.requestedSlot.duplicate ? 'Conflict · ' : 'Proposed · ') + nm, (p.requestedSlot.duplicate ? 'Requested time duplicates an existing booking' : 'Proposed change') + ' (' + r.requestId + ')');
+      (p.affectedSessions || []).forEach(function (a) { if (!S.calCoach || a.coach === S.calCoach) put(a.start, 'aff', 'Affected · ' + nm, 'Affected by ' + r.requestId); });
+    });
+    var coaches = Object.keys(s.availability.concat(s.sessions).reduce(function (o, x) { o[x.coach] = 1; return o; }, {}));
+    var weeks = ['2026-12-07', '2026-12-14', '2026-12-21'];
+    var h = '<div class="toolbar"><div class="row">' + weeks.map(function (w) { return '<button class="btn sm ' + (S.calWeek === w ? 'primary' : '') + '" data-week="' + w + '">Week of ' + esc(UI.day(w + 'T12:00:00Z')) + '</button>'; }).join('') + '</div>' +
+      '<select class="input" style="width:auto" data-change="calStudent"><option value="">All students</option>' + s.students.map(function (x) { return '<option value="' + x.studentId + '"' + (S.calStudent === x.studentId ? ' selected' : '') + '>' + esc(x.name) + '</option>'; }).join('') + '</select>' +
+      '<select class="input" style="width:auto" data-change="calCoach"><option value="">All coaches</option>' + coaches.map(function (c) { return '<option' + (S.calCoach === c ? ' selected' : '') + '>' + esc(c) + '</option>'; }).join('') + '</select>' +
+      '<span class="small muted right">' + icon('eye', 'icon-sm') + ' Decision support only — no drag-and-drop or calendar writes.</span></div>';
+    h += '<div class="wcal"><div class="ch" style="border-left:0"></div>' + days.map(function (k) { var d = new Date(k + 'T12:00:00Z'); return '<div class="ch">' + ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getUTCDay()] + ' ' + (+k.slice(8)) + '</div>'; }).join('');
+    hours.forEach(function (hr) {
+      h += '<div class="hr-l">' + (hr > 12 ? hr - 12 : hr) + (hr >= 12 ? ' PM' : ' AM') + '</div>';
+      days.forEach(function (k) { h += '<div class="cell">' + (cell[k + '|' + hr] || []).join('') + '</div>'; });
+    });
+    h += '</div><div class="legend"><span><i style="background:#DBEAFE"></i>Existing booking</span><span><i style="background:#DCFCE7"></i>Available coach slot</span><span><i style="background:#EEF2FF;outline:1px dashed #818CF8"></i>Proposed change</span><span><i style="background:#FEE2E2"></i>Affected session</span><span><i style="background:#FEE2E2;outline:1px dashed var(--err)"></i>Conflict</span><span>All times ET</span></div>';
+    return h;
+  };
+
+  // ------------------------------------------------------------------ POLICIES
+  VIEWS.policies = function () {
+    var s = st(), p = s.policy, m = s.policyMeta;
+    var ro = !isAdmin();
+    var h = '<div class="grid" style="grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)"><div class="card"><div class="card-h">' + icon('scale') + 'Active scheduling policy<span class="sub">— business rules are separate from AI prompts</span><span class="right">' + badge(m.version, 'warn') + '</span></div><div class="card-b" id="policy-form">' +
+      '<div class="banner warn" style="margin:0 0 10px">' + icon('cpu') + '<div>Rules are applied by the deterministic policy engine. Saving creates a new version and marks open, unapproved recommendations as stale.</div></div><div class="grid g2">';
+    s.policyFields.forEach(function (f) {
+      var v = p[f.key];
+      var inp;
+      if (f.type === 'number') inp = '<input class="input" type="number" min="' + f.min + '" max="' + f.max + '" step="1" name="' + f.key + '" value="' + esc(v) + '"' + (ro ? ' disabled' : '') + '>';
+      else if (f.type === 'boolean') inp = '<select class="input" name="' + f.key + '"' + (ro ? ' disabled' : '') + '><option value="true"' + (v ? ' selected' : '') + '>Yes</option><option value="false"' + (!v ? ' selected' : '') + '>No</option></select>';
+      else inp = '<select class="input" name="' + f.key + '"' + (ro ? ' disabled' : '') + '>' + f.options.map(function (o) { return '<option value="' + o + '"' + (v === o ? ' selected' : '') + '>' + esc(o.replace(/_/g, ' ')) + '</option>'; }).join('') + '</select>';
+      h += '<div class="field"><label class="f">' + esc(f.label) + '</label>' + inp + '</div>';
+    });
+    h += '</div><div class="row"><button class="btn primary" data-act="save-policy"' + (ro ? ' disabled' : '') + '>' + icon('save') + 'Save policy</button><button class="btn" data-act="reset-policy"' + (ro ? ' disabled' : '') + '>' + icon('rotate-ccw') + 'Reset to sample handbook defaults</button>' + (ro ? '<span class="small muted">Administrator role required</span>' : '') + '</div></div></div>';
+    h += '<div><div class="card"><div class="card-h">' + icon('info') + 'Version</div><div class="card-b"><dl class="kv"><dt>Policy version</dt><dd>' + esc(m.version) + '</dd><dt>Effective date</dt><dd>' + esc(m.effectiveDate) + '</dd><dt>Last modified by</dt><dd>' + esc(m.modifiedBy) + '</dd><dt>Last modified</dt><dd>' + esc(UI.dt(m.modifiedAt)) + '</dd></dl></div></div>' +
+      '<div class="card" style="margin-top:12px"><div class="card-h">' + icon('history') + 'Change history</div><div class="card-b" style="padding:0;max-height:360px;overflow:auto"><table class="tbl"><tr><th>Version</th><th>By</th><th>Changes</th></tr>' +
+      s.policyHistory.slice().reverse().map(function (x) { var ch = (x.changesJson && x.changesJson.changes) || {}; return '<tr><td><b>' + esc(x.version) + '</b><div class="small faint">' + esc(UI.dt(x.modifiedAt)) + '</div></td><td class="small">' + esc(x.modifiedBy) + '</td><td class="small">' + esc(x.changesJson ? x.changesJson.reason : '') + (Object.keys(ch).length ? '<br>' + Object.keys(ch).map(function (k) { return esc(k) + ': ' + esc(ch[k].from) + ' → ' + esc(ch[k].to); }).join('<br>') : '') + '</td></tr>'; }).join('') + '</table></div></div></div></div>';
+    return h;
+  };
+
+  // ------------------------------------------------------------------ INTEGRATIONS
+  var PROV_ICON = { 'Front': 'inbox', 'Retool': 'blocks', 'Zoho': 'database', 'Google Sheets': 'sheet', 'Custom API': 'webhook' };
+  VIEWS.integrations = function () {
+    var s = st();
+    var h = '<div class="banner ' + (s.mode === 'TEST' ? 'warn' : 'info') + '" style="margin:0 0 12px">' + icon(s.mode === 'TEST' ? 'flask-conical' : 'link') + '<div>' + (s.mode === 'TEST' ? '<b>Test Mode:</b> the application uses simulated / test data. Connection tests below are real read-only requests when run in Apps Script; status is never shown as Connected without a successful test.' : '<b>Connected Mode</b>') + ' All integrations are read-only — no write endpoints exist in this application.</div></div><div class="grid g3">';
+    s.integrations.forEach(function (i) {
+      h += '<div class="card"><div class="card-h">' + icon(PROV_ICON[i.provider] || 'plug') + esc(i.provider) + '<span class="right">' + connBadge(i.connectionStatus) + '</span></div><div class="card-b"><div class="small" style="margin-bottom:8px">' + esc(i.purpose) + '</div><dl class="kv small">' +
+        '<dt>Configuration</dt><dd>' + esc(i.configStatus) + '</dd><dt>Access level</dt><dd>' + esc(i.access) + '</dd><dt>Last success</dt><dd>' + esc(i.lastSuccessAt ? UI.dt(i.lastSuccessAt) : 'Never') + '</dd><dt>Last sync</dt><dd>' + esc(i.lastSyncAt ? UI.dt(i.lastSyncAt) : 'Never') + '</dd>' +
+        (i.lastError ? '<dt>Last error</dt><dd style="color:var(--err)">' + esc(i.lastError) + '</dd>' : '') + (i.mode === 'TEST' ? '<dt>Data</dt><dd>' + badge('Simulated / test data', 'warn') + '</dd>' : '') + '</dl>' +
+        '<div class="row wrap" style="margin-top:10px"><button class="btn sm" data-act="cfg-int" data-p="' + esc(i.provider) + '"' + (isAdmin() ? '' : ' disabled') + '>' + icon('settings-2') + 'Configure</button>' +
+        '<button class="btn sm" data-act="test-int" data-p="' + esc(i.provider) + '"' + (isAdmin() && i.configStatus === 'Configured' ? '' : ' disabled') + '>' + icon('activity') + 'Test connection</button>' +
+        '<button class="btn sm danger" data-act="dis-int" data-p="' + esc(i.provider) + '"' + (isAdmin() && i.configStatus === 'Configured' ? '' : ' disabled') + '>' + icon('power') + 'Disable</button></div></div></div>';
+    });
+    h += '</div>';
+    return h;
+  };
+  function configureIntegration(provider) {
+    var i = st().integrations.filter(function (x) { return x.provider === provider; })[0];
+    var body = '<div class="banner info" style="margin:0 0 10px">' + icon('lock') + '<div>Secrets are stored server-side in Apps Script Script Properties, never returned to the browser, never written to Sheets, logs or exports. Leave a secret blank to keep the stored value.</div></div>' +
+      (provider === 'Front' ? '<div class="banner warn" style="margin:0 0 10px">' + icon('shield') + '<div>Use a token with read-only access. Never grant send permissions.</div></div>' : '') +
+      (provider === 'Retool' || provider === 'Zoho' ? '<div class="banner warn" style="margin:0 0 10px">' + icon('alert-triangle') + '<div>Endpoints, scopes and field mappings require Mateo\'s confirmation. Data retrieval adapters are not implemented yet.</div></div>' : '') +
+      '<div class="grid g2">' + i.fields.map(function (f) { return '<div class="field"><label class="f">' + esc(f[1]) + '</label><input class="input" name="cfg_' + f[0] + '" value="' + esc(i.config[f[0]] || '') + '"></div>'; }).join('') +
+      i.secretFields.map(function (f) { return '<div class="field"><label class="f">' + esc(f[1]) + '</label><input class="input" type="password" autocomplete="off" name="sec_' + f[0] + '" placeholder="' + esc(i.secretsMasked[f[0]] || 'Not set') + '"></div>'; }).join('') + '</div>';
+    UI.modal({
+      title: 'Configure ' + provider, icon: 'settings-2', wide: true, body: body, actions: [
+        { label: 'Clear credentials', cls: 'danger', onClick: function () { return act('clearIntegrationSecrets', { provider: provider }, 'Credentials cleared'); } },
+        { label: 'Cancel' },
+        { label: 'Save configuration', cls: 'primary', onClick: function (close, root) {
+          var v = UI.formVals(root), config = {}, secrets = {};
+          Object.keys(v).forEach(function (k) { if (k.indexOf('cfg_') === 0) config[k.slice(4)] = v[k]; if (k.indexOf('sec_') === 0 && v[k]) secrets[k.slice(4)] = v[k]; });
+          return act('saveIntegration', { provider: provider, config: config, secrets: secrets }, provider + ' saved — status: Configured but untested').then(function () { return true; }, function () { return false; });
+        } }]
+    });
+  }
+
+  // ------------------------------------------------------------------ AI
+  VIEWS.ai = function () {
+    var a = st().ai, ro = !isAdmin(), u = a.usage;
+    var h = '<div class="grid" style="grid-template-columns:minmax(0,1.3fr) minmax(0,1fr)"><div class="card"><div class="card-h">' + icon('sparkles') + 'AI provider<span class="right">' + connBadge(a.status) + ' ' + (a.enabled ? badge('Enabled', 'ok') : badge('Disabled', 'gray')) + '</span></div><div class="card-b" id="ai-form">' +
+      (a.enabled && a.status === 'Connected' ? '' : '<div class="banner warn" style="margin:0 0 10px">' + icon('cpu') + '<div><b>Deterministic demonstration mode is active.</b> Classification, suggestions and drafts come from rules and templates and are labelled as such — never presented as AI output.</div></div>') +
+      '<div class="grid g2"><div class="field"><label class="f">Provider</label><select class="input" name="provider"' + (ro ? ' disabled' : '') + '>' + Object.keys(a.providers).map(function (k) { return '<option value="' + k + '"' + (a.provider === k ? ' selected' : '') + '>' + esc(a.providers[k].label) + (a.providers[k].implemented ? '' : ' — Not implemented') + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label class="f">Model identifier</label><input class="input" name="model" value="' + esc(a.model) + '" placeholder="e.g. a current Claude model id"' + (ro ? ' disabled' : '') + '></div>' +
+      '<div class="field"><label class="f">API key</label><input class="input" type="password" autocomplete="off" name="apiKey" placeholder="' + esc(a.keyMasked || 'Not set') + '"' + (ro ? ' disabled' : '') + '></div>' +
+      '<div class="field"><label class="f">API endpoint (optional)</label><input class="input" name="endpoint" value="' + esc(a.endpoint) + '" placeholder="Provider default"' + (ro ? ' disabled' : '') + '></div>' +
+      [['maxOutputTokens', 'Maximum output tokens'], ['timeoutSec', 'Timeout (seconds, advisory)'], ['retryLimit', 'Retry limit'], ['monthlyBudget', 'Monthly budget (USD)'], ['inputPrice', 'Input token price (USD / 1M)'], ['outputPrice', 'Output token price (USD / 1M)']].map(function (f) { return '<div class="field"><label class="f">' + f[1] + '</label><input class="input" type="number" step="any" name="' + f[0] + '" value="' + esc(a[f[0]]) + '"' + (ro ? ' disabled' : '') + '></div>'; }).join('') + '</div>' +
+      '<div class="row wrap"><button class="btn primary" data-act="ai-save"' + (ro ? ' disabled' : '') + '>' + icon('save') + 'Save configuration</button><button class="btn" data-act="ai-test"' + (ro || !a.hasKey ? ' disabled' : '') + '>' + icon('activity') + 'Test AI connection</button>' +
+      (a.enabled ? '<button class="btn" data-act="ai-enable" data-on="0"' + (ro ? ' disabled' : '') + '>' + icon('power') + 'Disable provider</button>' : '<button class="btn ok" data-act="ai-enable" data-on="1"' + (ro || a.status !== 'Connected' ? ' disabled' : '') + ' data-tip="Requires a successful connection test">' + icon('power') + 'Enable provider</button>') +
+      '<button class="btn danger" data-act="ai-clear"' + (ro || !a.hasKey ? ' disabled' : '') + '>' + icon('trash-2') + 'Clear API credentials</button></div>' +
+      (a.lastError ? '<div class="banner err" style="margin:10px 0 0">' + icon('alert-octagon') + '<div>' + esc(a.lastError) + '</div></div>' : '') +
+      '<div class="small muted" style="margin-top:10px">Production use requires a company-owned account controlled by Mateo — not personal credentials. Implemented adapter: Anthropic Messages API (not live-tested during development).</div></div></div>';
+    h += '<div><div class="card"><div class="card-h">' + icon('bar-chart-3') + 'Usage statistics</div><div class="card-b"><dl class="kv"><dt>Calls</dt><dd>' + u.calls + '</dd><dt>Failures</dt><dd>' + u.failures + '</dd><dt>Input tokens</dt><dd>' + u.inputTokens + '</dd><dt>Output tokens</dt><dd>' + u.outputTokens + '</dd>' +
+      '<dt>Actual vs estimated</dt><dd>' + u.actualCalls + ' with provider-reported usage · ' + u.estimatedCalls + ' estimated</dd><dt>Estimated cost</dt><dd>$' + u.totalCost.toFixed(4) + ' total · $' + u.monthCost.toFixed(4) + ' this month</dd></dl></div></div>' +
+      '<div class="card" style="margin-top:12px"><div class="card-h">' + icon('list') + 'AI capabilities & safeguards</div><div class="card-b small"><ul class="steps"><li>Intent classification, language detection, context extraction</li><li>Suggested actions — restricted to rule-permitted candidates</li><li>Email drafting & revision — validated against completion claims</li><li>Structured JSON output, schema-validated; invalid output falls back to rules and is logged</li><li>Business rules never live in prompts</li></ul></div></div></div></div>';
+    return h;
+  };
+
+  // ------------------------------------------------------------------ TEST CENTER
+  VIEWS.tests = function () {
+    var s = st();
+    var runs = {}; s.testResults.forEach(function (r) { (runs[r.runId] = runs[r.runId] || { id: r.runId, label: r.runLabel, at: r.runAt, rows: [] }).rows.push(r); });
+    var runList = Object.keys(runs).map(function (k) { return runs[k]; }).sort(function (a, b) { return new Date(b.at) - new Date(a.at); });
+    var cur = runs[S.testRunId] || runList[0];
+    var h = '<div class="toolbar"><button class="btn" data-act="seed"' + (isAdmin() ? '' : ' disabled') + '>' + icon('database-backup') + 'Load / reset sample dataset</button>' +
+      '<select class="input" style="width:auto" id="test-email"><option value="">Select email…</option>' + s.inbox.filter(function (e) { return e.synthetic; }).sort(function (a, b) { return a.emailNo - b.emailNo; }).map(function (e) { return '<option value="' + e.emailNo + '">Email ' + e.emailNo + ' — ' + esc(e.fromName) + '</option>'; }).join('') + '</select>' +
+      '<button class="btn" data-act="run-one"' + (canReview() ? '' : ' disabled') + '>' + icon('play') + 'Run selected email</button><button class="btn primary" data-act="run-all"' + (canReview() ? '' : ' disabled') + '>' + icon('play-circle') + 'Run all ten emails</button>' +
+      '<button class="btn right" data-act="export-tests"' + (runList.length ? '' : ' disabled') + '>' + icon('download') + 'Export test results</button></div>';
+    h += '<div class="banner info" style="margin:0 0 12px">' + icon('info') + '<div>Runs are dry analyses through the real pipeline (classification → identity → records → policy → suggestion → initial draft); they don\'t change request state. Expected labels are stored separately and are never read by the engine. Every run is preserved.</div></div>';
+    // expected
+    h += section('exp', 'Expected results (editable, independent of the engine)', '<div style="overflow:auto"><table class="tbl" id="exp-table"><tr><th>#</th><th>Intent</th><th>Student ID</th><th>Session(s) <span class="faint">YYYY-MM-DD HH:MM; …</span></th><th>Notice (min)</th><th>Policy</th><th>Action</th><th>Human</th><th>Notes</th></tr>' +
+      s.expected.slice().sort(function (a, b) { return a.emailNo - b.emailNo; }).map(function (x) {
+        function inp(n, w) { return '<input class="input" style="min-width:' + (w || 90) + 'px" data-exp="' + x.emailNo + '" name="' + n + '" value="' + esc(x[n] || '') + '">'; }
+        return '<tr><td><b>' + x.emailNo + '</b></td><td>' + inp('expectedIntent', 130) + '</td><td>' + inp('expectedStudentId', 80) + '</td><td>' + inp('expectedSessions', 180) + '</td><td>' + inp('expectedNoticeMin', 90) + '</td><td>' + inp('expectedPolicy', 200) + '</td><td>' + inp('expectedAction', 170) + '</td><td>' + inp('expectedHumanDecision', 50) + '</td><td>' + inp('notes', 200) + '</td></tr>';
+      }).join('') + '</table></div><div class="row" style="margin-top:8px"><button class="btn sm primary" data-act="save-exp"' + (canReview() ? '' : ' disabled') + '>' + icon('save') + 'Save expected results</button><span class="small muted">Actions use codes, e.g. ' + Object.keys(s.actions).slice(0, 4).join(', ') + '…</span></div>', {});
+    if (!cur) return h + '<div class="card">' + UI.empty('flask-conical', 'No test runs yet', 'Run all ten emails to generate evidence.') + '</div>';
+    var pass = cur.rows.filter(function (r) { return r.verdict === 'Pass'; }).length;
+    h += '<div class="toolbar" style="margin-top:12px"><b>Run</b><select class="input" style="width:auto" data-change="testRunId">' + runList.map(function (r) { return '<option value="' + r.id + '"' + (r.id === cur.id ? ' selected' : '') + '>' + esc(r.label) + ' — ' + esc(UI.dt(r.at)) + ' (' + r.rows.filter(function (x) { return x.verdict === 'Pass'; }).length + '/' + r.rows.length + ')</option>'; }).join('') + '</select>' +
+      badge(pass + ' / ' + cur.rows.length + ' pass', pass === cur.rows.length ? 'ok' : 'warn') + '<span class="small muted">' + runList.length + ' run(s) preserved</span></div>';
+    h += '<div class="tbl-wrap"><table class="tbl" style="font-size:12px"><tr><th>#</th><th>Expected intent</th><th>Actual intent</th><th>Exp. student</th><th>Actual student</th><th>Exp. session</th><th>Actual session</th><th>Exp. notice</th><th>Actual notice</th><th>Applicable policy</th><th>Expected action</th><th>Actual suggested action</th><th>Human</th><th>Suggested reply</th><th>Result</th><th>Observed issue</th><th>Corrective action</th><th></th></tr>' +
+      cur.rows.sort(function (a, b) { return a.emailNo - b.emailNo; }).map(function (r) {
+        var a = r.actualJson || {}, e = r.expectedJson || {}, f = r.fieldResultsJson || {};
+        function c(field, v) { return '<td style="' + (f[field] === 'fail' ? 'background:var(--err-50);color:var(--err)' : '') + '">' + esc(v || '—') + '</td>'; }
+        return '<tr><td><b>' + r.emailNo + '</b></td><td>' + esc(e.expectedIntent || '—') + '</td>' + c('intent', a.intent) + '<td>' + esc(e.expectedStudentId || '—') + '</td>' + c('student', a.studentId) + '<td>' + esc(e.expectedSessions || '—') + '</td>' + c('sessions', a.sessions) +
+          '<td>' + esc(e.expectedNoticeMin || '—') + '</td>' + c('notice', a.noticeMin ? a.noticeMin + ' (' + a.noticeDisplay + ')' : '') + '<td class="small" style="max-width:220px">' + esc(a.policy || '—') + '</td><td>' + esc(e.expectedAction || '—') + '</td>' + c('action', a.action) + c('humanDecision', a.humanDecision) +
+          '<td class="small" style="max-width:260px;white-space:pre-wrap">' + esc((a.reply || '').slice(0, 220)) + ((a.reply || '').length > 220 ? '…' : '') + '</td><td>' + badge(r.verdict, r.verdict === 'Pass' ? 'ok' : r.verdict === 'Fail' ? 'err' : 'warn') + '</td>' +
+          '<td class="small">' + esc(r.observedIssue || '') + '</td><td class="small">' + esc(r.correctiveAction || '') + '</td><td><button class="btn sm" data-act="annotate" data-id="' + r.resultId + '"' + (canReview() ? '' : ' disabled') + '>' + icon('pencil') + '</button></td></tr>';
+      }).join('') + '</table></div><div class="small muted" style="margin-top:6px">Extractor used: ' + esc((cur.rows[0] && cur.rows[0].actualJson && cur.rows[0].actualJson.source) || '') + '</div>';
+    return h;
+  };
+
+  // ------------------------------------------------------------------ LOGS
+  VIEWS.logs = function () {
+    var s = st();
+    var src = S.logsTab === 'errors' ? s.errors : s.activity;
+    var rows = src.filter(function (l) { return (!S.logSeverity || l.severity === S.logSeverity) && textMatch(S.logSearch, [l.eventType, l.message, l.requestId, l.component, l.user]); }).slice().reverse();
+    var h = '<div class="toolbar"><div class="row"><button class="btn sm ' + (S.logsTab === 'activity' ? 'primary' : '') + '" data-logtab="activity">Activity (' + s.activity.length + ')</button><button class="btn sm ' + (S.logsTab === 'errors' ? 'primary' : '') + '" data-logtab="errors">Errors (' + s.errors.length + ')</button></div>' +
+      '<select class="input" style="width:auto" data-change="logSeverity"><option value="">All severities</option>' + ['Info', 'Warning', 'Error'].map(function (x) { return '<option' + (S.logSeverity === x ? ' selected' : '') + '>' + x + '</option>'; }).join('') + '</select>' +
+      '<div class="search" style="margin:0">' + icon('search') + '<input data-input="logSearch" value="' + esc(S.logSearch) + '" placeholder="Search logs"></div><button class="btn right" data-act="export-logs">' + icon('download') + 'Export CSV</button></div>';
+    h += '<div class="tbl-wrap" style="max-height:calc(100vh - 150px)"><table class="tbl"><tr><th>Timestamp</th><th>Event</th><th>Request</th><th>Severity</th><th>Component</th><th>Message (sanitised)</th><th>User</th></tr>' +
+      (rows.length ? rows.map(function (l) { return '<tr' + (l.requestId ? ' class="click" data-openreq="' + esc(l.requestId) + '"' : '') + '><td class="small" style="white-space:nowrap">' + esc(UI.dt(l.timestamp)) + '</td><td class="mono">' + esc(l.eventType) + '</td><td class="mono small">' + esc(l.requestId || '') + '</td><td>' + sevBadge(l.severity) + '</td><td class="small">' + esc(l.component) + '</td><td class="small">' + esc(l.message) + (l.detail ? '<details><summary class="faint">detail</summary><pre class="mono" style="white-space:pre-wrap">' + esc(l.detail) + '</pre></details>' : '') + '</td><td class="small">' + esc(l.user) + '</td></tr>'; }).join('') : '<tr><td colspan="7">' + UI.empty('scroll-text', 'No log entries') + '</td></tr>') + '</table></div>';
+    return h;
+  };
+
+  // ------------------------------------------------------------------ SETTINGS
+  VIEWS.settings = function () {
+    var s = st(), g = s.connectedGate, u = s.user;
+    var h = '<div class="grid g2"><div class="card"><div class="card-h">' + icon('toggle-left') + 'Operating mode<span class="right"><span class="mode ' + (s.mode === 'CONNECTED' ? 'connected' : 'test') + '">' + (s.mode === 'CONNECTED' ? 'CONNECTED MODE' : 'TEST MODE') + '</span></span></div><div class="card-b">' +
+      '<div class="small" style="margin-bottom:8px">Connected Mode requires administrator approval, verified read-only connections, approved data sources, valid credentials, an approved AI account and successful connection tests. The app never switches modes automatically; all external writes stay prohibited in every mode.</div>' +
+      '<div class="small muted" style="margin-bottom:4px">Readiness checklist</div>' + (g.missing.length ? g.missing.map(function (m) { return '<div class="check">' + checkIcon('Failed') + '<div>' + esc(m) + '</div><span></span></div>'; }).join('') : '<div class="check">' + checkIcon('Passed') + '<div>All requirements met</div><span></span></div>') +
+      '<div class="row" style="margin-top:10px">' + (s.mode === 'TEST' ? '<button class="btn" data-act="mode-connected"' + (g.ready && isAdmin() ? '' : ' disabled') + ' data-tip="' + (g.ready ? 'Requires typed confirmation' : 'Unavailable until all requirements are met') + '">' + icon('link') + 'Enable Connected Mode</button>' : '<button class="btn" data-act="mode-test"' + (isAdmin() ? '' : ' disabled') + '>' + icon('flask-conical') + 'Return to Test Mode</button>') + '</div></div></div>';
+    h += '<div class="card"><div class="card-h">' + icon('user') + 'User & role</div><div class="card-b"><dl class="kv"><dt>Signed in as</dt><dd>' + esc(u.email) + '</dd><dt>Roles</dt><dd>' + u.roles.map(function (r) { return badge(r, r === 'Administrator' ? 'blue' : r === 'Scheduling Lead' ? 'ok' : 'gray'); }).join(' ') + '</dd><dt>Environment</dt><dd>' + esc(s.environment) + '</dd><dt>Reference date</dt><dd>' + esc(UI.dtz(s.referenceDate)) + ' (sample dataset)</dd><dt>Timezone</dt><dd>' + esc(s.policy.businessTimezone) + '</dd></dl>' +
+      '<div class="hr"></div><label class="row"><input type="checkbox" data-act-change="company"' + (s.companyAccountConfirmed ? ' checked' : '') + (isAdmin() ? '' : ' disabled') + '> AI API account is company-owned and controlled by Mateo (administrator confirmation)</label>' +
+      '<div class="small muted" style="margin-top:6px">Users and roles are managed in the <span class="mono">Users</span> tab of the database spreadsheet (roles: Administrator, Scheduling Lead, Viewer).</div></div></div></div>';
+    h += '<div class="card" style="margin-top:12px"><div class="card-h">' + icon('shield-check') + 'System boundaries (enforced in code)</div><div class="card-b"><div class="grid g2 small"><div><b style="color:var(--err)">Never</b><ul class="steps"><li>Sends email — there is no send function</li><li>Writes to Retool or Zoho — adapters are GET-only</li><li>Creates, cancels or reschedules sessions; changes credits</li><li>Approves policy exceptions automatically</li><li>Matches students by similar names</li><li>Claims a change is complete before Paula confirms it</li><li>Returns credentials to the browser or logs them</li></ul></div><div><b style="color:var(--ok)">Paula</b><ul class="steps"><li>Verifies identity, session, intent (Checkpoint 1)</li><li>Decides the action / exception (Checkpoint 2)</li><li>Executes changes manually and records the real outcome</li><li>Approves the final reply (Checkpoint 3)</li><li>Sends from Front and confirms sending</li></ul><div style="margin-top:6px"><span class="badge b-warn">Rules / System</span> <span class="badge b-ai">AI</span> <span class="badge b-ok">Human approval</span> <span class="badge b-blue">Administrator</span> <span class="badge b-err">Blocked / error</span></div></div></div></div></div>';
+    return h;
+  };
+
+  // ------------------------------------------------------------------ editor binding
+  function bindDraftEditor() {
+    var ed = document.getElementById('draft-editor');
+    if (ed) ed.addEventListener('input', function () { S.draftEdits[ed.getAttribute('data-req')] = ed.value; });
+  }
+
+  // ------------------------------------------------------------------ modals for review actions
+  function verifyModal(id) {
+    var r = st().requests.filter(function (x) { return x.requestId === id; })[0], a = r.analysisJson, s = a.context.student;
+    var body = '<div class="small muted" style="margin-bottom:8px">Checkpoint 1 — confirm each item. This records an internal verification only.</div>' +
+      [['student', 'Correct student: <b>' + esc(s.name) + '</b> (' + esc(s.studentId) + ') matches sender ' + esc(a.identity.senderEmail)],
+       ['session', 'Correct affected session(s): ' + (a.policy.affectedSessions.length ? a.policy.affectedSessions.map(function (x) { return esc(x.label); }).join('; ') : 'none / not applicable')],
+       ['intent', 'Correct intent: ' + esc(intentLabel(a.classification.primaryIntent))],
+       ['interpretation', 'Correct interpretation of dates, times and context (incl. flagged ambiguities)']].map(function (x) { return '<label class="row" style="align-items:flex-start;padding:5px 0"><input type="checkbox" name="' + x[0] + '"> <span>' + x[1] + '</span></label>'; }).join('');
+    UI.modal({ title: 'Verify identity & request', icon: 'badge-check', body: body, actions: [{ label: 'Cancel' }, { label: 'Confirm verification', cls: 'ok', onClick: function (c, root) { return act('verifyIdentity', { requestId: id, confirm: UI.formVals(root) }, 'Checkpoint 1 recorded').then(function () { return true; }, function () { return false; }); } }] });
+  }
+  function correctModal(id) {
+    var body = '<div class="banner warn" style="margin:0 0 10px">' + icon('alert-triangle') + '<div>Correcting the student invalidates the current recommendation, draft and approvals, discards the retrieved context, and recalculates everything for the selected record.</div></div>' +
+      '<div class="field"><label class="f">Student</label><select class="input" name="studentId">' + st().students.map(function (s) { return '<option value="' + s.studentId + '">' + esc(s.name) + ' — ' + esc(s.email) + ' (' + s.studentId + ')</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label class="f">How was the identity confirmed? (required)</label><textarea class="input" rows="2" name="note" placeholder="e.g. Confirmed in Zoho: alternate email on file"></textarea></div>';
+    UI.modal({ title: 'Correct student', icon: 'user-cog', body: body, actions: [{ label: 'Cancel' }, { label: 'Bind & re-evaluate', cls: 'primary', onClick: function (c, root) { var v = UI.formVals(root); return act('correctStudent', { requestId: id, studentId: v.studentId, note: v.note }, 'Identity corrected — request re-evaluated').then(function () { return true; }, function () { return false; }); } }] });
+  }
+  function decideModal(id, dec) {
+    var labels = { approve: 'Approve suggested action', approve_exception: 'Approve policy exception', edit: 'Edit action', reject: 'Reject action', clarify: 'Request clarification', escalate: 'Escalate', no_action: 'Confirm no action' };
+    var body = '<div class="banner info" style="margin:0 0 10px">' + icon('info') + '<div>This only changes internal status. Nothing is sent and no external system is updated.</div></div>';
+    if (dec === 'edit') body += '<div class="field"><label class="f">Action</label><select class="input" name="key">' + Object.keys(st().actions).map(function (k) { return '<option value="' + k + '">' + esc(st().actions[k].title) + '</option>'; }).join('') + '</select></div><div class="field"><label class="f">Describe the edited action</label><input class="input" name="description" placeholder="e.g. Move Dec 14 class to Dec 17 10 AM as a one-off exception"></div>';
+    body += '<div class="field"><label class="f">Note' + (dec === 'approve_exception' || dec === 'reject' ? ' (recommended)' : ' (optional)') + '</label><textarea class="input" rows="3" name="note"></textarea></div>';
+    UI.modal({ title: labels[dec], icon: 'clipboard-check', body: body, actions: [{ label: 'Cancel' }, { label: labels[dec], cls: dec === 'reject' ? 'danger' : 'ok', onClick: function (c, root) {
+      var v = UI.formVals(root);
+      return act('decideAction', { requestId: id, decision: dec, note: v.note, editedAction: dec === 'edit' ? { key: v.key, description: v.description } : null }, labels[dec] + ' — recorded').then(function () { S.tab = dec === 'clarify' ? 'reply' : 'actions'; render(); return true; }, function () { return false; });
+    } }] });
+  }
+
+  // ------------------------------------------------------------------ events
+  document.addEventListener('click', function (ev) {
+    var t = ev.target.closest('[data-nav],[data-collapse],[data-sel],[data-tab],[data-act],[data-kpi],[data-open],[data-sec],[data-week],[data-logtab],[data-history],[data-openreq],[data-check]');
+    if (!t) { if (S.notifOpen && !ev.target.closest('.dropdown')) { S.notifOpen = false; renderHeader(); } return; }
+    if (t.hasAttribute('data-check')) { S.checked[t.getAttribute('data-check')] = t.checked; ev.stopPropagation(); render(); return; }
+    if (t.hasAttribute('data-nav')) return go(t.getAttribute('data-nav'));
+    if (t.hasAttribute('data-collapse')) { S.collapsed = !S.collapsed; return render(); }
+    if (t.hasAttribute('data-sel')) { S.sel = t.getAttribute('data-sel'); return render(); }
+    if (t.hasAttribute('data-tab')) { S.tab = t.getAttribute('data-tab'); return render(); }
+    if (t.hasAttribute('data-open')) return openRequest(t.getAttribute('data-open'));
+    if (t.hasAttribute('data-openreq')) { var rq = st().requests.filter(function (x) { return x.requestId === t.getAttribute('data-openreq'); })[0]; if (rq) openRequest(rq.emailId, 'activity'); return; }
+    if (t.hasAttribute('data-history')) return showHistory(t.getAttribute('data-history'));
+    if (t.hasAttribute('data-sec')) { var k = t.getAttribute('data-sec'); S.collapsedSecs[k] = !S.collapsedSecs[k]; return render(); }
+    if (t.hasAttribute('data-week')) { S.calWeek = t.getAttribute('data-week'); return render(); }
+    if (t.hasAttribute('data-logtab')) { S.logsTab = t.getAttribute('data-logtab'); return render(); }
+    if (t.hasAttribute('data-kpi')) {
+      var kq = t.getAttribute('data-kpi');
+      if (kq === 'ai') return go('ai');
+      if (kq.indexOf('q:') === 0) return go('queue', { queueFilter: kq === 'q:approval' ? 'approval' : kq.slice(2) });
+      return go('inbox', { inboxFilter: kq, sel: null });
+    }
+    var a = t.getAttribute('data-act'), id = t.getAttribute('data-id');
+    switch (a) {
+      case 'refresh': return load(true).then(function () { UI.toast('Data refreshed'); });
+      case 'notif': S.notifOpen = !S.notifOpen; ev.stopPropagation(); return renderHeader();
+      case 'sort': S.sort = S.sort === 'desc' ? 'asc' : 'desc'; return render();
+      case 'process-one': return act('processEmails', { emailIds: [id] }, 'Email processed');
+      case 'process-selected': var ids = Object.keys(S.checked).filter(function (k) { return S.checked[k]; }); S.checked = {}; return act('processEmails', { emailIds: ids }).then(function (r) { UI.toast(r.processed.length + ' processed' + (r.skipped.length ? ', ' + r.skipped.length + ' skipped (' + r.skipped[0].reason + ')' : ''), 'ok'); });
+      case 'process-all': return act('processEmails', { all: true }).then(function (r) { UI.toast(r.processed.length + ' email(s) processed' + (r.skipped.length ? ', ' + r.skipped.length + ' skipped' : ''), 'ok'); });
+      case 'reprocess': return act('reprocess', { requestId: id }, 'Re-evaluated with current data and policy');
+      case 'verify': return verifyModal(id);
+      case 'correct': return correctModal(id);
+      case 'reject-match': return UI.confirmModal('Reject identity match', 'The sender will be treated as unverified. The recommendation, draft and approvals are invalidated and student-specific data is discarded.', 'Reject match', 'danger').then(function (ok) { if (ok) act('rejectMatch', { requestId: id }, 'Match rejected'); });
+      case 'clarify': return decideModal(id, 'clarify');
+      case 'decide': return decideModal(id, t.getAttribute('data-dec'));
+      case 'save-exec':
+        var root = document.getElementById('exec-form'), v = UI.formVals(root), tasks = {};
+        Object.keys(v).forEach(function (k) { if (k.indexOf('task_') === 0) tasks[k.slice(5)] = v[k]; });
+        return act('updateExecution', { requestId: id, tasks: tasks, outcome: { status: v.status, actualAction: v.actualAction, actualSessionLocal: v.actualSessionLocal, actualCreditAdjustment: v.actualCreditAdjustment, verifiedBalance: v.verifiedBalance, notes: v.notes } }, 'Execution outcome recorded');
+      case 'gen': delete S.draftEdits[id]; return act('generateDraft', { requestId: id, stage: t.getAttribute('data-stage') }, 'Draft generated');
+      case 'revise': delete S.draftEdits[id]; return act('reviseDraft', { requestId: id, instruction: t.getAttribute('data-ins') }, 'Draft revised');
+      case 'save-draft': var txt = S.draftEdits[id]; if (txt == null) return UI.toast('No changes to save'); return act('saveDraftEdit', { requestId: id, text: txt }, 'Draft saved as a new version').then(function () { delete S.draftEdits[id]; });
+      case 'copy': var rr = st().requests.filter(function (x) { return x.requestId === id; })[0]; var dd = rr && rr.currentDraft; if (!dd) return; return UI.copy(S.draftEdits[id] != null ? S.draftEdits[id] : dd.text).then(function () { UI.toast('Reply copied to clipboard', 'ok'); });
+      case 'approve-draft': return UI.confirmModal('Approve final reply', 'Approving marks this text as ready. <b>It will not be sent.</b> You will copy it and send it from Front yourself.', 'Approve reply', 'ok').then(function (ok) { if (ok) act('approveDraft', { requestId: id }, 'Reply approved — ready to send manually'); });
+      case 'sent': return UI.confirmModal('Confirm manual sending', 'Confirm that you sent the approved reply yourself from Front.', 'Yes, I sent it', 'ok').then(function (ok) { if (ok) act('confirmSent', { requestId: id }, 'Manual sending recorded'); });
+      case 'export-requests': return call('exportRequests').then(function (csv) { UI.download('requests.csv', csv); });
+      case 'export-tests': return call('exportTests').then(function (csv) { UI.download('test-results.csv', csv); });
+      case 'export-logs': return call('exportLogs').then(function (csv) { UI.download('activity-logs.csv', csv); });
+      case 'edit-student': return editStudent(id);
+      case 'save-policy': var pv = UI.formVals(document.getElementById('policy-form')); return UI.confirmModal('Save policy', 'A new policy version will be created. Open, unapproved recommendations will be marked stale for re-evaluation.', 'Save policy').then(function (ok) { if (ok) act('savePolicy', { policy: pv }).then(function (r) { UI.toast('Saved ' + r.version + ' — ' + r.requestsMarkedStale + ' request(s) marked stale', 'ok'); }); });
+      case 'reset-policy': return UI.confirmModal('Reset policy', 'Reset all fields to the sample handbook defaults (creates a new version).', 'Reset').then(function (ok) { if (ok) act('resetPolicy', {}, 'Policy reset to handbook defaults'); });
+      case 'cfg-int': return configureIntegration(t.getAttribute('data-p'));
+      case 'test-int': return act('testIntegration', { provider: t.getAttribute('data-p') }).then(function (r) { UI.toast(t.getAttribute('data-p') + ': ' + r.status + ' — ' + r.message, r.status === 'Connected' ? 'ok' : 'err'); });
+      case 'dis-int': return act('disableIntegration', { provider: t.getAttribute('data-p') }, 'Integration disabled');
+      case 'ai-save': var av = UI.formVals(document.getElementById('ai-form')); var key = av.apiKey; delete av.apiKey; return act('saveAIConfig', { config: av, apiKey: key }, 'AI configuration saved');
+      case 'ai-test': return act('testAI', {}).then(function (r) { UI.toast(r.message, r.ok ? 'ok' : 'err'); });
+      case 'ai-enable': return act('setAIEnabled', { enabled: t.getAttribute('data-on') === '1' }, 'AI provider ' + (t.getAttribute('data-on') === '1' ? 'enabled' : 'disabled'));
+      case 'ai-clear': return UI.confirmModal('Clear AI credentials', 'The stored API key will be deleted and the provider disabled.', 'Clear', 'danger').then(function (ok) { if (ok) act('clearAICredentials', {}, 'AI credentials cleared'); });
+      case 'seed': return UI.confirmModal('Load / reset sample dataset', 'This clears synthetic students, sessions, inbox and all request state, then reloads the sample dataset. Logs, policies, configuration, expected labels and test runs are preserved.', 'Reset dataset', 'danger').then(function (ok) { if (ok) act('seedData', { confirm: true }, 'Sample dataset loaded'); S.sel = null; });
+      case 'run-one': var n = Number(document.getElementById('test-email').value); if (!n) return UI.toast('Select an email first', 'err'); return act('runTests', { emailNos: [n], label: 'Email ' + n + ' run' }).then(function (r) { S.testRunId = r.runId; render(); });
+      case 'run-all': return act('runTests', { label: 'All ten emails' }).then(function (r) { S.testRunId = r.runId; render(); UI.toast(r.results.filter(function (x) { return x.verdict === 'Pass'; }).length + '/' + r.results.length + ' passed', 'ok'); });
+      case 'save-exp': var rows = {}; document.querySelectorAll('[data-exp]').forEach(function (el) { var n2 = el.getAttribute('data-exp'); (rows[n2] = rows[n2] || { emailNo: n2 })[el.name] = el.value; }); return act('saveExpected', { rows: Object.keys(rows).map(function (k) { return rows[k]; }) }, 'Expected results saved');
+      case 'annotate': return annotate(id);
+      case 'mode-connected': return UI.modal({ title: 'Enable Connected Mode', icon: 'link', body: '<div class="small">Type <b>ENABLE CONNECTED MODE</b> to confirm.</div><input class="input" name="c" style="margin-top:8px">', actions: [{ label: 'Cancel' }, { label: 'Enable', cls: 'primary', onClick: function (c, root) { return act('setMode', { mode: 'CONNECTED', confirm: UI.formVals(root).c }, 'Connected Mode enabled').then(function () { return true; }, function () { return false; }); } }] });
+      case 'mode-test': return act('setMode', { mode: 'TEST' }, 'Test Mode');
+    }
+  });
+  document.addEventListener('change', function (ev) {
+    var t = ev.target;
+    if (t.hasAttribute('data-change')) { S[t.getAttribute('data-change')] = t.value; if (t.getAttribute('data-change') === 'inboxFilter') S.sel = null; return render(); }
+    var a = t.getAttribute('data-act-change');
+    if (a === 'lang') { delete S.draftEdits[t.getAttribute('data-id')]; return act('reviseDraft', { requestId: t.getAttribute('data-id'), instruction: 'language', language: t.value }, 'Draft regenerated in ' + (t.value === 'es' ? 'Spanish' : 'English')); }
+    if (a === 'company') return act('setCompanyAccount', { confirmed: t.checked }, 'Saved');
+  });
+  var searchTimer;
+  document.addEventListener('input', function (ev) {
+    var t = ev.target, k = t.getAttribute('data-input');
+    if (!k) return;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () {
+      S[k] = t.value; render();
+      var el = document.querySelector('[data-input="' + k + '"]'); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    }, 200);
+  });
+
+  function editStudent(id) {
+    var s = student(id);
+    UI.modal({ title: 'Edit synthetic student ' + id, icon: 'pencil', body: '<div class="banner warn" style="margin:0 0 10px">' + icon('flask-conical') + '<div>Test Mode only. Editing marks this student\'s open requests stale and invalidates approvals.</div></div><div class="grid g2">' +
+      [['name', 'Name'], ['email', 'Email'], ['packageName', 'Package'], ['coach', 'Coach'], ['credits', 'Credits'], ['reschedulesUsed', 'Reschedules used']].map(function (f) { return '<div class="field"><label class="f">' + f[1] + '</label><input class="input" name="' + f[0] + '" value="' + esc(s[f[0]]) + '"></div>'; }).join('') + '</div>',
+      actions: [{ label: 'Cancel' }, { label: 'Save', cls: 'primary', onClick: function (c, root) { var v = UI.formVals(root); v.studentId = id; return act('saveStudent', { student: v }, 'Synthetic record updated').then(function () { return true; }, function () { return false; }); } }] });
+  }
+  function annotate(id) {
+    var r = st().testResults.filter(function (x) { return x.resultId === id; })[0];
+    UI.modal({ title: 'Annotate result — Email ' + r.emailNo, icon: 'pencil', body: '<div class="field"><label class="f">Verdict</label><select class="input" name="verdict">' + ['Pass', 'Fail', 'Needs review'].map(function (v) { return '<option' + (r.verdict === v ? ' selected' : '') + '>' + v + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label class="f">Observed issue</label><textarea class="input" rows="2" name="issue">' + esc(r.observedIssue) + '</textarea></div><div class="field"><label class="f">Corrective action (only record fixes actually implemented)</label><textarea class="input" rows="2" name="corrective">' + esc(r.correctiveAction) + '</textarea></div>',
+      actions: [{ label: 'Cancel' }, { label: 'Save', cls: 'primary', onClick: function (c, root) { var v = UI.formVals(root); return act('annotateTest', { resultId: id, verdict: v.verdict, issue: v.issue, corrective: v.corrective }, 'Annotation saved').then(function () { return true; }, function () { return false; }); } }] });
+  }
+
+  load();
+})();
+var VIEWS;
+</script>
